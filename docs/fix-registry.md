@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1328 Networking: UDP to `host.docker.internal` reaches the Mac's loopback, as TCP does (unreleased)
+- Fixes: #1328 (the VM's rules and its relay took TCP only, so a container's UDP datagrams to `host.docker.internal` (`198.19.248.254`) went unanswered; a bridged container's are now taken by a `tproxy` rule and the VM's own (`--network host`) by a `redirect` in `output`, and relayed to the Mac's loopback through the same checks as a TCP connection)
+- Caused: none known
+- Caused by: -
+- Check: `host-internal-udp`, `host-internal-udp-hostnet`, `host-loopback-off-udp`, `crates/kiri-init/src/linux/relay.rs::host_udp_sessions_relay_datagrams_from_bridges_and_the_vm_itself`, `crates/kiri/src/daemon/ports.rs::host_udp_refuses_what_host_bound_refuses`
+
 ### #1476 Engine: the boot layer inventory no longer walks every layer file each time (unreleased)
 - Fixes: #1476 (on a Linux host / WSL, every boot asks the agent for `LayerInventory`, a 30 s fast call, and `layers::inventory` in `crates/kiri-init/src/linux/layers.rs` measured each layer's disk usage by walking all of its files. With 267 layers and about 300,000 files on a cold WSL disk that walk took close to 5 minutes, and one build layer holding a `.bun` cache and `node_modules` over 30 s alone, so after a VM loss every boot timed out (`guest agent timed out`, `the VM stopped unexpectedly` every 30 s) and no container could start, across Kiri and Windows restarts. A layer's measured size is now added to its `<hex>.done` marker as an `unpacked_bytes=` line (diff_id kept on the first line) and read from there afterwards. The inventory measures for at most 2 s, a deadline the walk inside one layer also checks, and reports what is left as 0, which the host's image store never takes over a known size; a forked `kiri-measure` child (the agent stays single-threaded) measures the rest at low priority, is reaped by `agent::reap` and stopped at shutdown. On that store the first boot took 4.5 s, the child measured all 269 layers in about 5 minutes, and the next boot took 200 ms. The marker is rewritten only while it is still there, through a temporary file made with `O_EXCL`, so a layer retired meanwhile keeps no marker and a link at the temporary name is never written through)
 - Caused: none known

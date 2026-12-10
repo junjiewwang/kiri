@@ -861,3 +861,8 @@ crates/kiri-init/src/linux/layers.rs::inventory_past_its_budget_reports_unmeasur
 crates/kiri-init/src/linux/layers.rs::recording_a_size_neither_revives_a_marker_nor_follows_a_link	#1476	Recording a layer's size must not bring back the marker of a layer retired meanwhile, clobber a concurrently replaced marker inode, or write through a link at the temporary name
 crates/kiri-init/src/linux/layers.rs::layers_left_unmeasured_are_measured_by_a_child	#1476	A layer larger than the boot's measuring budget was cut short at every boot and never measured, costing the whole budget each time
 crates/kiri-init/src/linux/layers.rs::failed_or_non_dir_layer_walk_returns_none	#1476	A failed or incomplete layer disk walk returned 0 or a partial count and would persist it permanently in the .done marker
+host-internal-udp	#1328	A container's UDP datagram to host.docker.internal was dropped: only TCP was relayed to the Mac's loopback
+host-internal-udp-hostnet	#1328	A --network host container's UDP datagram to host.docker.internal was dropped: the output chain took TCP only
+host-loopback-off-udp	#1328	A UDP session to the host skipped the checks a TCP one goes through: with KIRI_HOST_LOOPBACK=off the loopback would still be reached
+crates/kiri-init/src/linux/relay.rs::host_udp_sessions_relay_datagrams_from_bridges_and_the_vm_itself	#1328	The guest's UDP relay: a bridged datagram lost its tproxy socket on the way through the bridge hooks, and a redirected one read another client's port from conntrack
+crates/kiri/src/daemon/ports.rs::host_udp_refuses_what_host_bound_refuses	#1328	The host's UDP relay dialed the loopback for what the TCP one refuses
