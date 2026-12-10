@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1328 Networking: UDP to `host.docker.internal` reaches the Mac's loopback, as TCP does (unreleased)
+- Fixes: #1328 (the VM's rules and its relay took TCP only, so a container's UDP datagrams to `host.docker.internal` (`198.19.248.254`) went unanswered; a bridged container's are now taken by a `tproxy` rule and the VM's own (`--network host`) by a `redirect` in `output`, and relayed to the Mac's loopback through the same checks as a TCP connection)
+- Caused: none known
+- Caused by: -
+- Check: `host-internal-udp`, `host-internal-udp-hostnet`, `host-loopback-off-udp`, `crates/kiri-init/src/linux/relay.rs::host_udp_sessions_relay_datagrams_from_bridges_and_the_vm_itself`, `crates/kiri/src/daemon/ports.rs::host_udp_refuses_what_host_bound_refuses`
+
 ### #1499 Published ports: survive a burst of connections through the VM's relay (unreleased)
 - Fixes: no issue (with 600 requests at once on an Intel Mac whose NAT network was unreachable, about 39% failed on 0.3.3: the guest agent kept the kernel's limit of 1024 open files at two for each connection, its vsock queue held 128, and one refused dial set `NO_FRAMED_RELAY` for good. 1024 connections could also use up the 2048 threads a Mac may allow a process, leaving none for the engine's API. Also here: an image build session ends alone when out of threads, the containerd bridge listens for pipe dials before its hello, and unit tests that failed on Intel or busy Macs)
 - Caused: none known
