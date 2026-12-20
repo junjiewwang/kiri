@@ -2375,12 +2375,13 @@ pub fn remove_nat() -> io::Result<()> {
 }
 
 /// The mark `udp_tproxy_rule` puts on a datagram for the host address, and
-/// the routing table the policy rule for that mark points at: a local
-/// default route, so the kernel delivers the datagram to the agent's
-/// transparent listener where the routing decision would forward it to the
-/// uplink. `0x4b49` reads "KI" in ASCII; the table id is one no `ip route`
-/// has a name for.
-pub const TPROXY_MARK: u32 = 0x4b49;
+/// the routing table the policy rule for that mark points at: a local `/32`
+/// route for the host address, so the kernel delivers the datagram to the
+/// agent's transparent listener where the routing decision would forward it to
+/// the uplink. Bit 31 is set (`0x8000_4b49`) so it can never collide with a
+/// positive Linux interface index stamped by `table bridge kiri` (`#1413`);
+/// the table id is one no `ip route` has a name for.
+pub const TPROXY_MARK: u32 = 0x8000_4b49;
 pub const TPROXY_TABLE: u32 = 1049;
 const TPROXY_RULE_PREF: u32 = 100;
 
@@ -2401,66 +2402,70 @@ pub fn host_udp_taken() -> bool {
 }
 
 // uapi/linux/fib_rules.h. libc's FRA_* values are not the kernel's.
-const FRA_FWMASK: u16 = 14;
 const FRA_PRIORITY: u16 = 6;
 const FRA_FWMARK: u16 = 10;
 const FRA_TABLE: u16 = 15;
+const FRA_FWMASK: u16 = 16;
+const FRA_IP_PROTO: u16 = 22;
 const RTA_TABLE: u16 = 15;
 /// fib_rule_hdr.action: look the destination up in the rule's table.
 const FR_ACT_TO_TBL: u8 = 1;
 
-/// `ip rule add pref 100 fwmark <TPROXY_MARK> lookup <TPROXY_TABLE>` and
-/// `ip route add local default dev lo table <TPROXY_TABLE>`: what
+/// `ip rule add pref 100 ipproto udp fwmark <TPROXY_MARK>/0xffffffff lookup <TPROXY_TABLE>`
+/// and `ip route add local <host_addr>/32 dev lo table <TPROXY_TABLE>`: what
 /// `udp_tproxy_rule` needs next to it, as any tproxy setup does. A datagram
 /// the rule marks still goes through the routing decision, and the host
 /// address is routed to the uplink. Both stay as they are once made (the
 /// rule, there already, answers EEXIST; the route is replaced), so Kiri's
 /// table can be rebuilt freely next to them.
-pub fn install_tproxy_routing() -> io::Result<()> {
+pub fn install_tproxy_routing(host_addr: [u8; 4]) -> io::Result<()> {
     let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
     match nl.request(&mut [tproxy_rule_msg()]) {
         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
         r => r?,
     }
-    nl.request(&mut [tproxy_route_msg(index_of("lo")?)])
+    nl.request(&mut [tproxy_route_msg(index_of("lo")?, host_addr)])
 }
 
-/// RT_TABLE_UNSPEC (252): the table comes as a rule attribute, as in the
-/// header. libc has it 0.
-const RT_TABLE_UNSPEC: u8 = 252;
+/// RT_TABLE_COMPAT (252): the real table ID (> 255) comes in `FRA_TABLE`.
+const RT_TABLE_COMPAT: u8 = 252;
 
 /// `struct fib_rule_hdr` as the VM's kernel reads it: family, dst_len,
 /// src_len, tos, table, res1, res2, action, then 4 bytes of flags.
 fn fib_rule_hdr() -> [u8; 12] {
     let mut b = [0u8; 12];
     b[0] = libc::AF_INET as u8;
-    b[4] = RT_TABLE_UNSPEC;
+    b[4] = RT_TABLE_COMPAT;
     b[7] = FR_ACT_TO_TBL;
     b
 }
 
-/// The rule matches datagrams by their whole mark, and sends them to
+/// The rule matches UDP datagrams by their whole mark, and sends them to
 /// `TPROXY_TABLE`. `EXCL`: a rule is never replaced here (that makes a second
 /// one), so the caller can tell that it is there.
 fn tproxy_rule_msg() -> Msg {
     let mut m = Msg::new(libc::RTM_NEWRULE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
     m.raw(&fib_rule_hdr());
-    m.attr_u32(FRA_FWMASK, u32::MAX).attr_u32(FRA_PRIORITY, TPROXY_RULE_PREF).attr_u32(FRA_FWMARK, TPROXY_MARK).attr_u32(FRA_TABLE, TPROXY_TABLE);
+    m.attr_u32(FRA_FWMASK, u32::MAX)
+        .attr_u32(FRA_PRIORITY, TPROXY_RULE_PREF)
+        .attr_u32(FRA_FWMARK, TPROXY_MARK)
+        .attr_u32(FRA_TABLE, TPROXY_TABLE)
+        .attr(FRA_IP_PROTO, &[libc::IPPROTO_UDP as u8]);
     m
 }
 
-/// `local default dev lo table <TPROXY_TABLE>`: every marked datagram, the
-/// host address included, is a local address then. No `RTA_DST`, as `ip
-/// route add` sends none for a default route: the kernel's policy wants
-/// exactly 4 bytes there, and refuses an empty one with ERANGE.
-fn tproxy_route_msg(lo: i32) -> Msg {
+/// `local <host_addr>/32 dev lo table <TPROXY_TABLE>`: only marked UDP
+/// datagrams to `host_addr` are routed locally to `HostUdp`'s transparent
+/// socket, never unrelated destinations.
+fn tproxy_route_msg(lo: i32, host_addr: [u8; 4]) -> Msg {
     let mut m = Msg::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE);
     let mut rt = [0u8; 12];
     rt[0] = libc::AF_INET as u8;
+    rt[1] = 32;
     rt[5] = libc::RTPROT_BOOT;
     rt[6] = libc::RT_SCOPE_HOST;
     rt[7] = libc::RTN_LOCAL;
-    m.raw(&rt).attr_u32(RTA_TABLE, TPROXY_TABLE).attr_u32(RTA_OIF, lo as u32);
+    m.raw(&rt).attr(RTA_DST, &host_addr).attr_u32(RTA_TABLE, TPROXY_TABLE).attr_u32(RTA_OIF, lo as u32);
     m
 }
 
@@ -3391,31 +3396,35 @@ mod tests {
         }
     }
 
-    /// The policy rule matches the whole mark, sends to `TPROXY_TABLE`; the
-    /// route of that table is `local default` on `lo`, the header fields as
-    /// the kernel listed them for `ip rule add` and `ip route add`.
+    /// The policy rule matches UDP datagrams by their whole mark and sends
+    /// them to `TPROXY_TABLE`; the route of that table is `local <host>/32` on
+    /// `lo`, so unrelated destinations and non-UDP traffic are never steered.
     #[test]
     fn tproxy_routing_is_a_mark_rule_and_a_local_route() {
+        assert_ne!(TPROXY_MARK & 0x8000_0000, 0, "high bit avoids colliding with positive Linux ifindex marks");
         let r = tproxy_rule_msg();
         assert_eq!(u16::from_ne_bytes([r.buf[4], r.buf[5]]), libc::RTM_NEWRULE);
         assert_eq!(u16::from_ne_bytes([r.buf[6], r.buf[7]]) & (NLM_F_CREATE | NLM_F_EXCL), NLM_F_CREATE | NLM_F_EXCL, "EXCL: EEXIST tells that the rule is there; a replaced rule becomes a second one");
         let hdr = &r.buf[16..28];
         assert_eq!(hdr[0], libc::AF_INET as u8);
-        assert_eq!(hdr[4], RT_TABLE_UNSPEC);
+        assert_eq!(hdr[4], RT_TABLE_COMPAT);
         assert_eq!(hdr[7], FR_ACT_TO_TBL);
         let a = attrs(&r.buf[28..]);
         assert_eq!(get(&a, FRA_PRIORITY), &TPROXY_RULE_PREF.to_ne_bytes());
         assert_eq!(get(&a, FRA_FWMARK), &TPROXY_MARK.to_ne_bytes());
         assert_eq!(get(&a, FRA_TABLE), &TPROXY_TABLE.to_ne_bytes());
         assert_eq!(get(&a, FRA_FWMASK), &u32::MAX.to_ne_bytes());
+        assert_eq!(FRA_FWMASK, 16, "uapi FRA_FWMASK is 16 (14 is FRA_SUPPRESS_PREFIXLEN)");
+        assert_eq!(FRA_IP_PROTO, 22, "uapi FRA_IP_PROTO is 22 (23 is FRA_SPORT_RANGE)");
+        assert_eq!(get(&a, FRA_IP_PROTO), &[libc::IPPROTO_UDP as u8]);
 
-        let m = tproxy_route_msg(7);
+        let host = [198, 19, 248, 254];
+        let m = tproxy_route_msg(7, host);
         assert_eq!(u16::from_ne_bytes([m.buf[4], m.buf[5]]), RTM_NEWROUTE);
-        // family, a default route, host scope, local
-        assert_eq!((m.buf[16], m.buf[17], m.buf[22], m.buf[23]), (libc::AF_INET as u8, 0, libc::RT_SCOPE_HOST, libc::RTN_LOCAL));
-        let a = attrs(&m.buf[28..]).into_iter().map(|(ty, _)| ty).collect::<Vec<_>>();
-        assert_eq!(a, [RTA_TABLE, RTA_OIF], "no RTA_DST: an empty one is refused with ERANGE, the policy wants 4 bytes");
+        // family, /32 host route, host scope, local
+        assert_eq!((m.buf[16], m.buf[17], m.buf[22], m.buf[23]), (libc::AF_INET as u8, 32, libc::RT_SCOPE_HOST, libc::RTN_LOCAL));
         let a = attrs(&m.buf[28..]);
+        assert_eq!(get(&a, RTA_DST), &host);
         assert_eq!(get(&a, RTA_TABLE), &TPROXY_TABLE.to_ne_bytes());
         assert_eq!(get(&a, RTA_OIF), &7u32.to_ne_bytes());
     }
@@ -4198,7 +4207,11 @@ mod tests {
         // Both wildcard and loopback-only get IPv4 and IPv6 output loopback redirects.
         let out_ports: Vec<u16> = rules
             .iter()
-            .filter(|r| chain_of(r) == "output" && names(r) == ["meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "redir"])
+            .filter(|r| {
+                chain_of(r) == "output"
+                    && names(r) == ["meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "redir"]
+                    && get(&attrs(get(&exprs(r)[3].1, 3)), 1) == [127, 0, 0, 1]
+            })
             .map(|r| u16::from_be_bytes(get(&attrs(get(&exprs(r)[5].1, 3)), 1).try_into().unwrap()))
             .collect();
         assert_eq!(out_ports, vec![18080, 18081]);
@@ -4241,7 +4254,12 @@ mod tests {
         assert_eq!(col_pre.len(), 2, "ports 1026 and 1038 both get prerouting bridge DNAT");
         let col_out: Vec<u16> = bcol
             .iter()
-            .filter(|m| msg_ty(m) == newrule && chain_of(m) == "output" && names(m) == ["meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "redir"])
+            .filter(|m| {
+                msg_ty(m) == newrule
+                    && chain_of(m) == "output"
+                    && names(m) == ["meta", "cmp", "payload", "cmp", "payload", "cmp", "immediate", "redir"]
+                    && get(&attrs(get(&exprs(m)[3].1, 3)), 1) == [127, 0, 0, 1]
+            })
             .map(|r| u16::from_be_bytes(get(&attrs(get(&exprs(r)[5].1, 3)), 1).try_into().unwrap()))
             .collect();
         assert_eq!(col_out, vec![1038], "output loopback skips host_port 1026 but keeps 1038");

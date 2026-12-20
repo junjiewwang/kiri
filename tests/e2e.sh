@@ -1291,7 +1291,7 @@ fi
 only mac t relay-worker-nofile "nofile=raised" $D run --rm --network host --pid host --privileged busybox:1.37 sh -c '
   pid=$(ps | grep kiri-relay | grep -v grep | awk "{print \$1}" | head -1)
   [ -z "$pid" ] && { echo "kiri-relay missing"; exit 1; }
-  grep "Max open files" /proc/$pid/limits | awk "{print (\$4 == \$5 ? \"nofile=raised\" : \"nofile=soft=\" \$4 \" hard=\" \$5)}"'
+  grep "Max open files" /proc/$pid/limits | awk "{print (\$4 > 1024 && \$4 == \$5 ? \"nofile=raised\" : \"nofile=soft=\" \$4 \" hard=\" \$5)}"'
 # More than the kernel's 128 inotify instances for one user, as parallel .NET
 # test hosts need (#1454). On a Linux host the limit is the host's own.
 only mac t inotify-instances "held=1500" $D run --rm alpine sh -c '

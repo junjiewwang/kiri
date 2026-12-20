@@ -877,7 +877,7 @@ fn install_tproxy_routing() {
     if TPROXY_ROUTING.load(std::sync::atomic::Ordering::Relaxed) || !netlink::host_udp_taken() {
         return;
     }
-    match netlink::install_tproxy_routing() {
+    match netlink::install_tproxy_routing(HOST_ADDR) {
         Ok(()) => TPROXY_ROUTING.store(true, std::sync::atomic::Ordering::Relaxed),
         Err(e) => eprintln!("kiri-init: no local route for the datagrams the tproxy rule marks; UDP to the host's address goes unanswered: {e}"),
     }

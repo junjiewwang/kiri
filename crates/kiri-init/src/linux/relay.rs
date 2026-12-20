@@ -96,9 +96,10 @@ pub struct Relay {
     udp: bool,
     /// The container's bytes go to the host in frames (`FRAMED_PORT`).
     framed: bool,
-    /// A host-bound UDP session's client: the key its next datagrams arrive by
-    /// on the listener before the session's own socket takes them over.
-    udp_peer: Option<std::net::SocketAddrV4>,
+    /// A host-bound UDP session's `(client, bound_dst, loopback_port)` key so
+    /// one client talking to multiple destination ports gets distinct sessions
+    /// and direct packets to the relay port never reuse an existing session.
+    udp_peer: Option<(std::net::SocketAddrV4, std::net::SocketAddrV4, u16)>,
 }
 
 pub fn listen_udp() -> io::Result<OwnedFd> {
@@ -123,7 +124,10 @@ pub fn accept(listener: &OwnedFd) -> Option<Relay> {
     // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
     let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
     if fd < 0 {
-        note_fd_error("accept forwarded client", &io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        if !would_block(&e) {
+            note_fd_error("accept forwarded client", &e);
+        }
         return None;
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
@@ -248,11 +252,15 @@ impl Relay {
         // Suppress host POLLIN while a non-blocking TCP connect is still in
         // flight: `try_step` returns early on `ENOTCONN` without draining
         // queued host bytes, so polling host POLLIN then would busy-spin (#1412).
-        let host_ev = if self.target.is_none() || (self.connected && !self.up.eof && self.up.buf.len() < BUF) {
-            libc::POLLIN
+        let host_ev = if self.udp && self.target.is_some() && !self.connected {
+            libc::POLLOUT
         } else {
-            0
-        } | if self.down.buf.is_empty() { 0 } else { libc::POLLOUT };
+            (if self.target.is_none() || (self.connected && !self.up.eof && self.up.buf.len() < BUF) {
+                libc::POLLIN
+            } else {
+                0
+            }) | if self.down.buf.is_empty() { 0 } else { libc::POLLOUT }
+        };
         // Never register a descriptor with `events == 0`: Linux `poll()` always
         // reports `POLLHUP` regardless of `events`, which busy-spins the loop
         // at 100% CPU on half-closed streams (#1412).
@@ -283,8 +291,8 @@ impl Relay {
         self.host.as_raw_fd() == fd || self.target.as_ref().is_some_and(|t| t.as_raw_fd() == fd)
     }
 
-    /// The client of a host-bound UDP session (`HostUdp`).
-    pub fn udp_peer(&self) -> Option<std::net::SocketAddrV4> {
+    /// The `(client, bound_dst, loopback_port)` key of a host-bound UDP session.
+    pub fn udp_peer(&self) -> Option<(std::net::SocketAddrV4, std::net::SocketAddrV4, u16)> {
         self.udp_peer.filter(|_| self.udp)
     }
 
@@ -344,6 +352,24 @@ impl Relay {
         }
         if self.udp {
             let target = self.target.as_ref().expect("checked").as_raw_fd();
+            if !self.connected {
+                drain_udp_target(target, &mut self.down);
+                let mut pfd = libc::pollfd { fd: self.host.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                // SAFETY: polling an owned descriptor.
+                if unsafe { libc::poll(&mut pfd, 1, 0) } <= 0 || pfd.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) == 0 {
+                    return Ok(());
+                }
+                let mut err: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: SO_ERROR reads a c_int on an owned socket.
+                if unsafe { libc::getsockopt(self.host.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&mut err as *mut libc::c_int).cast(), &mut len) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if err != 0 {
+                    return Err(io::Error::from_raw_os_error(err));
+                }
+                self.connected = true;
+            }
             return udp_step(self.host.as_raw_fd(), target, &mut self.up, &mut self.down);
         }
         let target = self.target.as_ref().expect("checked").as_raw_fd();
@@ -421,6 +447,20 @@ fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()>
 
 /// Frames from the host become datagrams; datagrams become frames. A full
 /// socket buffer drops datagrams, as UDP may.
+fn drain_udp_target(target: RawFd, down: &mut Pipe) {
+    let mut d = [0u8; MAX_DATAGRAM];
+    while down.buf.len() + 2 + MAX_DATAGRAM <= BUF * 2 {
+        // SAFETY: receiving into a local buffer.
+        let n = unsafe { libc::recv(target, d.as_mut_ptr().cast(), d.len(), libc::MSG_DONTWAIT) };
+        if n < 0 {
+            break; // EAGAIN, or ECONNREFUSED from an ICMP: nothing to pass on
+        }
+        down.buf.extend_from_slice(&(n as u16).to_be_bytes());
+        down.buf.extend_from_slice(&d[..n as usize]);
+        down.last_io = Instant::now();
+    }
+}
+
 fn udp_step(host: RawFd, target: RawFd, up: &mut Pipe, down: &mut Pipe) -> io::Result<()> {
     if !up.eof && up.buf.len() < BUF {
         match read_into(host, &mut up.buf, BUF) {
@@ -453,17 +493,7 @@ fn udp_step(host: RawFd, target: RawFd, up: &mut Pipe, down: &mut Pipe) -> io::R
         down.shut = true;
         return Ok(());
     }
-    let mut d = [0u8; MAX_DATAGRAM];
-    while down.buf.len() + 2 + MAX_DATAGRAM <= BUF * 2 {
-        // SAFETY: receiving into a local buffer.
-        let n = unsafe { libc::recv(target, d.as_mut_ptr().cast(), d.len(), libc::MSG_DONTWAIT) };
-        if n < 0 {
-            break; // EAGAIN, or ECONNREFUSED from an ICMP: nothing to pass on
-        }
-        down.buf.extend_from_slice(&(n as u16).to_be_bytes());
-        down.buf.extend_from_slice(&d[..n as usize]);
-        down.last_io = Instant::now();
-    }
+    drain_udp_target(target, down);
     let before = down.buf.len();
     let out = match write_from(host, &mut down.buf) {
         Ok(()) => Ok(()),
@@ -587,7 +617,10 @@ pub fn accept_egress_with(
         )
     };
     if fd < 0 {
-        note_fd_error("accept egress client", &io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        if !would_block(&e) {
+            note_fd_error("accept egress client", &e);
+        }
         return None;
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
@@ -694,7 +727,10 @@ pub fn accept_host_bound_with(
     // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
     let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
     if fd < 0 {
-        note_fd_error("accept host-bound client", &io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        if !would_block(&e) {
+            note_fd_error("accept host-bound client", &e);
+        }
         return None;
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
@@ -1084,8 +1120,11 @@ impl HostUdp<'_> {
         (port != self.relay_port).then_some(port)
     }
 
-    fn take(&mut self, relays: &mut Vec<Relay>, dial: &mut impl FnMut() -> io::Result<OwnedFd>) {
-        loop {
+    fn take(&mut self, relays: &mut Vec<Relay>, dial: &mut impl FnMut() -> io::Result<(OwnedFd, bool)>) {
+        // Cap UDP listener work per poll tick so a UDP flood cannot starve TCP
+        // relays, ICMP relays, or shutdown signals.
+        const MAX_UDP_PER_TICK: usize = 64;
+        for _ in 0..MAX_UDP_PER_TICK {
             let (n, peer, dst) = match recv_datagram(self.listener.as_raw_fd(), &mut self.buf) {
                 Ok(Some((n, peer, Some(dst)))) => (n, peer, dst),
                 Ok(_) => return,
@@ -1094,28 +1133,32 @@ impl HostUdp<'_> {
                     return;
                 }
             };
-            if let Some(r) = relays.iter_mut().find(|r| !r.dead && r.udp_peer() == Some(peer)) {
+            // Always validate destination before looking up any existing session
+            // so direct packets to the relay port or another destination port
+            // never hijack an active session.
+            let Some(port) = self.loopback_port(dst, peer) else { continue };
+            let key = (peer, dst, port);
+            if let Some(r) = relays.iter_mut().find(|r| !r.dead && r.udp_peer() == Some(key)) {
                 r.feed_datagram(&self.buf[..n]);
                 continue;
             }
-            let Some(port) = self.loopback_port(dst, peer) else { continue };
-            // Drain the datagram but do not open a session while the cap is
-            // reached; the listener must stay drained so poll does not spin.
-            if relays.len() >= MAX_RELAYS {
-                note_fd_error("relay session cap reached (UDP)", &io::Error::from_raw_os_error(libc::EMFILE));
+            // Drop any dead or same-4-tuple session holding the `(dst, peer)`
+            // binding before opening the replacement.
+            relays.retain(|r| r.udp_peer().is_none_or(|(p, d, _)| !(p == peer && d == dst)));
+            // Drain the datagram without opening a session if the cap is reached
+            // and no half-closed relay can be retired.
+            if !ensure_relay_slot(relays, "relay session cap reached (UDP)") {
                 continue;
             }
-            // The client's earlier session (the host ended it) holds the
-            // address the new one binds: gone first.
-            relays.retain(|r| r.udp_peer() != Some(peer));
-            let (Ok(socket), Ok(host)) = (host_udp_session(dst, peer), dial()) else { continue };
+            let (Ok(socket), Ok((host, connecting))) = (host_udp_session(dst, peer), dial()) else { continue };
+            if sys::set_nonblocking(host.as_raw_fd()).is_err() {
+                continue;
+            }
+            let mut down = Pipe::new();
             let mut header = [127, 0, 0, 1, 0, 0];
             header[4..].copy_from_slice(&port.to_be_bytes());
-            // SAFETY: a 6-byte write to a just-opened blocking stream; its buffer is empty.
-            if unsafe { libc::write(host.as_raw_fd(), header.as_ptr().cast(), 6) } != 6 || sys::set_nonblocking(host.as_raw_fd()).is_err() {
-                continue; // both sockets are dropped: the client hears nothing, as from a real host
-            }
-            let mut relay = Relay { host, target: Some(socket), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: true, framed: false, udp_peer: Some(peer) };
+            down.buf.extend_from_slice(&header);
+            let mut relay = Relay { host, target: Some(socket), connected: !connecting, header: Vec::new(), up: Pipe::new(), down, dead: false, udp: true, framed: false, udp_peer: Some(key) };
             relay.feed_datagram(&self.buf[..n]);
             relays.push(relay);
         }
@@ -1189,7 +1232,7 @@ pub fn start_vm_relays(host_addr: [u8; 4], host_port: u16, egress_port: u16) -> 
         || dial_host(HOST_VSOCK_PORT),
         || dial_host(EGRESS_VSOCK_PORT),
         || super::transport::dial_nonblock(super::icmp_relay::EGRESS_ICMP_PORT),
-        || dial_host(HOST_UDP_VSOCK_PORT),
+        || super::transport::dial_nonblock(HOST_UDP_VSOCK_PORT),
     )?;
     VM_RELAYS_PID.store(worker.pid, std::sync::atomic::Ordering::Release);
     Ok(worker)
@@ -1204,7 +1247,7 @@ pub fn start_vm_relays_with(
     host_port: u16,
     dial_host_bound: impl FnMut() -> io::Result<OwnedFd>,
     dial_egress: impl FnMut() -> io::Result<OwnedFd>,
-    dial_host_udp: impl FnMut() -> io::Result<OwnedFd>,
+    dial_host_udp: impl FnMut() -> io::Result<(OwnedFd, bool)>,
 ) -> io::Result<VmRelays> {
     start_vm_relays_inner(
         host_listener,
@@ -1231,7 +1274,7 @@ fn start_vm_relays_inner(
     mut dial_host_bound: impl FnMut() -> io::Result<OwnedFd>,
     mut dial_egress: impl FnMut() -> io::Result<OwnedFd>,
     mut dial_icmp: impl FnMut() -> io::Result<(OwnedFd, bool)>,
-    mut dial_host_udp: impl FnMut() -> io::Result<OwnedFd>,
+    mut dial_host_udp: impl FnMut() -> io::Result<(OwnedFd, bool)>,
 ) -> io::Result<VmRelays> {
     let (alive_r, alive_w) = sys::pipe()?;
     let (ready_r, ready_w) = sys::pipe()?;
@@ -1346,6 +1389,28 @@ fn retire_stalest_half_closed(relays: &mut [Relay]) -> bool {
     true
 }
 
+fn listener_readable(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: non-blocking readiness check on an owned listening socket.
+    unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLIN) != 0 }
+}
+
+/// Ensures `relays.len() < MAX_RELAYS`, retiring and dropping the stalest
+/// half-closed session only when a new client actually needs a slot.
+fn ensure_relay_slot(relays: &mut Vec<Relay>, context: &str) -> bool {
+    if relays.len() < MAX_RELAYS {
+        return true;
+    }
+    if retire_stalest_half_closed(relays) {
+        relays.retain(|r| !r.dead);
+        if relays.len() < MAX_RELAYS {
+            return true;
+        }
+    }
+    note_fd_error(context, &io::Error::from_raw_os_error(libc::EMFILE));
+    false
+}
+
 fn close_worker_fds(ranges: &[(libc::c_uint, libc::c_uint)]) -> bool {
     for &(first, last) in ranges {
         // SAFETY: closing unused inherited descriptors in the forked worker.
@@ -1379,16 +1444,19 @@ fn vm_relays_loop(
     dial_host_bound: &mut impl FnMut() -> io::Result<OwnedFd>,
     dial_egress: &mut impl FnMut() -> io::Result<OwnedFd>,
     dial_icmp: &mut impl FnMut() -> io::Result<(OwnedFd, bool)>,
-    dial_host_udp: &mut impl FnMut() -> io::Result<OwnedFd>,
+    dial_host_udp: &mut impl FnMut() -> io::Result<(OwnedFd, bool)>,
 ) {
     let mut udp = udp_listener.map(|l| HostUdp { listener: l, host_addr, relay_port: host_port, buf: vec![0; MAX_DATAGRAM] });
     let mut relays: Vec<Relay> = Vec::new();
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
     loop {
+        let can_accept = relays.len() < MAX_RELAYS || relays.iter().any(Relay::is_half_closed);
         fds.clear();
         fds.push(libc::pollfd { fd: alive.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: host_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: egress_listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        // Do not poll TCP listeners while at capacity with nothing to evict,
+        // so queued clients stay in the kernel backlog instead of busy-spinning.
+        fds.push(libc::pollfd { fd: if can_accept { host_listener.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: if can_accept { egress_listener.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 });
         // Always present (fd -1 is ignored by poll), so the relays start after it.
         fds.push(libc::pollfd { fd: udp.as_ref().map_or(-1, |u| u.listener.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         let icmp_start = fds.len();
@@ -1411,26 +1479,24 @@ fn vm_relays_loop(
         if fds[0].revents != 0 {
             return;
         }
-        // Leave new clients in the listen backlog while the session cap is
-        // reached, and free the stalest half-closed session first. Accepting
-        // and then failing to dial the host would reset the client instead.
-        let at_cap = relays.len() >= MAX_RELAYS;
-        if at_cap {
-            retire_stalest_half_closed(&mut relays);
-            note_fd_error("relay session cap reached", &io::Error::from_raw_os_error(libc::EMFILE));
-        }
-        if !at_cap && fds[1].revents != 0 {
-            while let Some(r) = accept_host_bound_with(host_listener, host_addr, host_port, &mut *dial_host_bound) {
+        if fds[1].revents != 0 {
+            let mut pending = true;
+            while pending && ensure_relay_slot(&mut relays, "relay session cap reached") {
+                let Some(r) = accept_host_bound_with(host_listener, host_addr, host_port, &mut *dial_host_bound) else { break };
                 if !r.dead {
                     relays.push(r);
                 }
+                pending = listener_readable(host_listener.as_raw_fd());
             }
         }
-        if !at_cap && fds[2].revents != 0 {
-            while let Some(r) = accept_egress_with(egress_listener, host_addr, &mut *dial_egress) {
+        if fds[2].revents != 0 {
+            let mut pending = true;
+            while pending && ensure_relay_slot(&mut relays, "relay session cap reached") {
+                let Some(r) = accept_egress_with(egress_listener, host_addr, &mut *dial_egress) else { break };
                 if !r.dead {
                     relays.push(r);
                 }
+                pending = listener_readable(egress_listener.as_raw_fd());
             }
         }
         if fds[3].revents != 0 && let Some(udp) = &mut udp {
@@ -2532,8 +2598,8 @@ mod tests {
             // socket the tproxy rule assigned to it (NO_SOCKET), and is dropped.
             sys::write_file("/proc/sys/net/bridge/bridge-nf-call-iptables", "0").unwrap();
             netlink::install_nat_with_egress(eth0, net::HOST_ADDR, net::HOST_RELAY_PORT, true, &[], [192, 168, 64, 1], &["kiri0".to_owned()], None, net::EGRESS_RELAY_PORT, &[], &skip).unwrap();
-            netlink::install_tproxy_routing().unwrap();
-            netlink::install_tproxy_routing().unwrap(); // there already
+            netlink::install_tproxy_routing(net::HOST_ADDR).unwrap();
+            netlink::install_tproxy_routing(net::HOST_ADDR).unwrap(); // there already
 
             // The Mac's relay: a process of its own, as the fork below needs
             // a single-threaded process.
@@ -2558,7 +2624,7 @@ mod tests {
                 net::HOST_RELAY_PORT,
                 || Err::<OwnedFd, _>(std::io::Error::other("no host-bound TCP in this test")),
                 || Err::<OwnedFd, _>(std::io::Error::other("no egress TCP in this test")),
-                move || UnixStream::connect(&udp_path).map(OwnedFd::from),
+                move || UnixStream::connect(&udp_path).map(|s| (OwnedFd::from(s), false)),
             )
             .unwrap();
             let worker_pid = worker.pid();
@@ -2656,24 +2722,28 @@ mod tests {
         (host_peer, target_peer, relay)
     }
 
-    fn fd_count() -> usize {
-        std::fs::read_dir("/proc/self/fd").unwrap().count()
+    fn peer_closed(sock: &UnixStream) -> bool {
+        let mut pfd = libc::pollfd { fd: sock.as_raw_fd(), events: 0, revents: 0 };
+        // SAFETY: polling a single valid pollfd we own.
+        unsafe { libc::poll(&mut pfd, 1, 0) >= 0 && (pfd.revents & libc::POLLHUP) != 0 }
     }
 
     #[test]
     fn stalled_half_closed_relay_is_retired_and_frees_its_descriptors() {
-        let (_host_peer, _target_peer, mut relay) = stalled_relay();
+        let (host_peer, target_peer, mut relay) = stalled_relay();
         relay.poll_peer_close();
         assert!(!relay.dead, "a fresh half-close keeps serving the client's upload");
+        assert!(!peer_closed(&host_peer), "host side stays open while relay is alive");
+        assert!(!peer_closed(&target_peer), "target side stays open while relay is alive");
 
         let stale = Instant::now() - super::HALF_CLOSED_IDLE - Duration::from_secs(1);
         relay.up.last_io = stale;
         relay.down.last_io = stale;
-        let before = fd_count();
         relay.poll_peer_close();
         assert!(relay.dead, "a stalled half-closed relay must be retired after HALF_CLOSED_IDLE");
         drop(relay);
-        assert!(fd_count() <= before - 2, "both descriptors must go back to the worker");
+        assert!(peer_closed(&host_peer), "host descriptor must be closed when relay is dropped");
+        assert!(peer_closed(&target_peer), "target descriptor must be closed when relay is dropped");
     }
 
     #[test]
@@ -2700,10 +2770,11 @@ mod tests {
     fn a_pile_of_stalled_half_closed_relays_gives_its_descriptors_back() {
         // The incident in the guest: hundreds of FIN_WAIT2 peers never send
         // their FIN, and the worker's 1024 descriptors are all held by them.
-        // Other tests in this process open descriptors too, so measure the
-        // difference immediately before and after the relays are dropped.
-        let mut relays: Vec<_> = (0..300).map(|_| stalled_relay().2).collect();
-        let before = fd_count();
+        // Verify POLLHUP directly on both peer ends so parallel tests never race
+        // on process-wide /proc/self/fd counts (150 * 4 = 600 fds fits inside a
+        // 1024 soft RLIMIT_NOFILE).
+        let mut pairs: Vec<_> = (0..150).map(|_| stalled_relay()).collect();
+        let mut relays: Vec<_> = pairs.iter_mut().map(|(_, _, r)| r).collect();
 
         let stale = Instant::now() - super::HALF_CLOSED_IDLE - Duration::from_secs(1);
         for r in &mut relays {
@@ -2712,8 +2783,11 @@ mod tests {
             r.poll_peer_close();
         }
         assert!(relays.iter().all(|r| r.dead), "every stalled relay must be retired");
-        drop(relays);
-        assert!(fd_count() <= before - 600, "both descriptors of every relay must be released");
+        let peers: Vec<_> = pairs.into_iter().map(|(h, t, r)| { drop(r); (h, t) }).collect();
+        assert!(
+            peers.iter().all(|(h, t)| peer_closed(h) && peer_closed(t)),
+            "both descriptors of every relay must be released"
+        );
     }
 
     #[test]
