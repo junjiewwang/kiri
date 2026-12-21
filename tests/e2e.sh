@@ -153,7 +153,26 @@ sys_names() { local out='' s; for s in ${1//,/ }; do out="${out:+$out and }$(sys
 # there, else the reason. `needs WHAT` skips a check while it is missing;
 # KIRI_TEST_STRICT=1 (for runs meant to have everything) fails it instead.
 # shellcheck disable=SC2034 # read through `missing`
-NO_TTY='' NO_BUILDX='' NO_FINDER='' NO_AMD64='' NO_HOMES_DIR=''
+NO_TTY='' NO_BUILDX='' NO_FINDER='' NO_AMD64='' NO_HOMES_DIR='' NO_HOSTNET_PORTS=''
+# #1405: the engine reads KIRI_HOST_NETWORK_PORTS when it starts. Find the
+# allowlist on the process holding the engine's socket: the checks below use
+# two ports of their own and skip (or say why, under KIRI_TEST_STRICT=1) on
+# an engine started without them. `all` is not enough here: this suite starts
+# several other host-network containers, and set_ports rolls its whole batch
+# back if one of their listeners is already published on the Mac.
+# shellcheck disable=SC2034 # read through `missing`
+NO_HOSTNET_PORTS="the engine was not started with a KIRI_HOST_NETWORK_PORTS allowlist naming 19021 and 19022"
+HP_ENV=''
+for _p in $(lsof -t "$SOCK" 2>/dev/null); do
+  HP_ENV=$(ps eww -p "$_p" 2>/dev/null | grep -o 'KIRI_HOST_NETWORK_PORTS=[^ ]*' | head -1)
+  [ -n "$HP_ENV" ] && break
+done
+HP_LOWER=$(printf %s "${HP_ENV#*=}" | tr A-Z a-z)
+HP_OK=1
+for _port in 19021 19022; do
+  case ",$HP_LOWER," in *",$_port,"*) ;; *) HP_OK=0 ;; esac
+done
+[ "$HP_OK" = 1 ] && NO_HOSTNET_PORTS=''
 # A terminal: macOS's BSD script (util-linux's takes other arguments), else
 # a small pty helper in Python.
 if [ "$(uname -s)" = Darwin ] && command -v script >/dev/null; then PTY="script -q /dev/null"
@@ -1328,6 +1347,41 @@ else
   only linux,wsl t host-internal-not-loopback "Connection refused" $D run --rm alpine wget -qO- -T 3 http://host.docker.internal:18998/
 fi
 kill "$HTTP_PID" "$UDP_PID" ${HTTP_LO_PID:+"$HTTP_LO_PID"}; rm -rf "$HTTP_DIR"
+
+# #1405: an opt-in engine-level allowlist publishes a --network host
+# container's TCP listeners on the Mac's loopback at the same port. The
+# engine needs an allowlist naming 19021 and 19022 (NO_HOSTNET_PORTS above),
+# and the containers declare no -p at all, as tools generating definitions
+# for native Linux do. Ports 19021-19024 are the suite's own, nowhere else.
+section "host-network port allowlist (#1405)"
+only mac
+needs hostnet-ports
+HP_AUTO=19021 HP_LATE=19022 HP_EXPLICIT=19023 HP_OTHER=19024
+$D rm -f hnports-auto hnports-late hnports-explicit >/dev/null 2>&1
+# busybox's httpd binds at once, so start()'s short discovery window sees it.
+$D run -d --name hnports-auto --network host busybox:1.36 \
+  sh -c "echo HOSTNET-PORTS-AUTO > /tmp/index.html; exec httpd -f -p $HP_AUTO -h /tmp" >/dev/null
+[ "$SYS" = mac ] && [ -z "$NO_HOSTNET_PORTS" ] && ready "http://127.0.0.1:$HP_AUTO"
+t hostnet-ports-auto-loopback "HOSTNET-PORTS-AUTO" curl -s -m 5 "http://127.0.0.1:$HP_AUTO/"
+t hostnet-ports-loopback-only "$HP_AUTO/tcp -> 127.0.0.1:$HP_AUTO" $D port hnports-auto
+# Host networking shares the VM's netns: discovery sees its DNS and relay
+# listeners too. They must never be republished on the Mac.
+t hostnet-ports-no-system "ok" bash -c "$D port hnports-auto | grep -qE '^(53|1026|1038|1039|1042)/tcp ' && echo leaked || echo ok"
+$D rm -f hnports-auto >/dev/null
+code hostnet-ports-gone 7 curl -s -m 2 "http://127.0.0.1:$HP_AUTO/"
+# An explicit -p wins: nothing automatic is added beside the declared binding.
+$D run -d --name hnports-explicit --network host -p $HP_EXPLICIT:$HP_OTHER busybox:1.36 \
+  sh -c "echo HOSTNET-PORTS-EXPLICIT > /tmp/index.html; exec httpd -f -p $HP_OTHER -h /tmp" >/dev/null
+[ "$SYS" = mac ] && [ -z "$NO_HOSTNET_PORTS" ] && ready "http://127.0.0.1:$HP_EXPLICIT"
+t hostnet-ports-explicit-wins "HOSTNET-PORTS-EXPLICIT" curl -s -m 5 "http://127.0.0.1:$HP_EXPLICIT/"
+t hostnet-ports-explicit-no-auto "ok" bash -c "$D port hnports-explicit | grep -qE '^$HP_OTHER/tcp -> 127.0.0.1:$HP_OTHER' && echo auto-leaked || echo ok"
+$D rm -f hnports-explicit >/dev/null
+# A server that starts listening after start()'s discovery window: the API
+# redoes discovery without restarting the container.
+$D run -d --name hnports-late --network host python:3.13-alpine \
+  sh -c "sleep 2; echo HOSTNET-PORTS-LATE > /tmp/index.html; cd /tmp && exec python3 -m http.server $HP_LATE --bind 0.0.0.0" >/dev/null
+t hostnet-ports-retrigger "HOSTNET-PORTS-LATE" bash -c "for _ in \$(seq 30); do curl -s --unix-socket $(printf %q "$SOCK") http://d/kiri/containers/hnports-late/listening | grep -qw $HP_LATE && break; sleep 0.3; done; curl -s --unix-socket $(printf %q "$SOCK") -X POST -H 'Content-Type: application/json' -d '{\"auto\":true}' http://d/kiri/containers/hnports-late/ports >/dev/null; curl -s -m 5 'http://127.0.0.1:$HP_LATE/'"
+$D rm -f hnports-late >/dev/null
 
 section "container domains"
 if [ -z "$FEATURE" ]; then
