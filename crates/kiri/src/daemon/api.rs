@@ -1954,6 +1954,12 @@ fn save_resources(
 
 fn set_ports(req: &Request, engine: &Engine, id: &str) -> Result<Value, Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    // Redo the opt-in discovery (#1405): a listener can appear after its
+    // container started, or after an earlier forward lost a port conflict.
+    if body["auto"].as_bool() == Some(true) {
+        engine.auto_forward_ports(id);
+        return Ok(Value::Null);
+    }
     let mut ports = Vec::new();
     for p in body["ports"].as_array().into_iter().flatten() {
         let container_port = p["container_port"].as_u64().filter(|v| (1..=65535).contains(v)).ok_or_else(|| Error::BadRequest("container_port must be 1 to 65535".into()))? as u16;

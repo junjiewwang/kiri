@@ -1733,6 +1733,52 @@ fn vm_published_ports<'a>(bound: impl Iterator<Item = (u16, &'a str, u16)>) -> V
     out
 }
 
+/// Opt-in automatic forwarding of `--network host` TCP listeners (#1405):
+/// off, every discovered port, or an allowlist of ports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostNetworkPorts {
+    Off,
+    All,
+    Only(BTreeSet<u16>),
+}
+
+/// `KIRI_HOST_NETWORK_PORTS`: off by default, `on` for every listener, or a
+/// comma-separated allowlist of the ports to forward. Anything else is off.
+pub fn host_network_ports_for(raw: Option<&str>) -> HostNetworkPorts {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else { return HostNetworkPorts::Off };
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" | "all" => return HostNetworkPorts::All,
+        "0" | "off" | "false" | "no" => return HostNetworkPorts::Off,
+        _ => {}
+    }
+    let ports: BTreeSet<u16> = raw.split(',').filter_map(|p| p.trim().parse::<u16>().ok()).filter(|p| *p != 0).collect();
+    if ports.is_empty() { HostNetworkPorts::Off } else { HostNetworkPorts::Only(ports) }
+}
+
+/// Bindings that forward a host-network container's discovered TCP listeners
+/// to the same ports on the Mac's loopback (#1405). One binding per port,
+/// `host_ip` loopback only, so nothing is exposed on the Mac's other addresses.
+pub fn host_network_bindings(reach: &[u16], allow: &HostNetworkPorts) -> Vec<Binding> {
+    let allowed = |p: u16| match allow {
+        HostNetworkPorts::Off => false,
+        HostNetworkPorts::All => true,
+        HostNetworkPorts::Only(ports) => ports.contains(&p),
+    };
+    let mut out: Vec<Binding> = Vec::new();
+    for &p in reach {
+        // With host networking the container shares the VM's netns, so
+        // `listening()` sees the VM's own listeners too (DNS on 53, the
+        // egress/host relay ports). Never republish those on the Mac.
+        if p < 1024 || [1026, 1038, 1039, 1042].contains(&p) {
+            continue;
+        }
+        if p != 0 && allowed(p) && !out.iter().any(|b| b.host_port == p) {
+            out.push(Binding { container_port: p, proto: "tcp".into(), host_ip: "127.0.0.1".into(), host_port: p });
+        }
+    }
+    out
+}
+
 /// The TCP ports (container port, port bound on the Mac) that are on the
 /// Mac's loopback: bound on 127.0.0.1 or on every IPv4 address, once each.
 /// A port on one other address, or on IPv6 only, is not.
@@ -5474,12 +5520,39 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, Throttled, WARN_EVERY, connected_udp, dial_loopback, expected_relay_error, host_bound_allowed, host_loopback_from, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit, vm_relay_refused};
+    use super::{HostNetworkPorts, MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, Throttled, WARN_EVERY, connected_udp, dial_loopback, expected_relay_error, host_bound_allowed, host_loopback_from, host_network_bindings, host_network_ports_for, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit, vm_relay_refused};
     use std::io;
     use std::net::IpAddr;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+
+    /// #1405: `KIRI_HOST_NETWORK_PORTS` is off by default, on for every
+    /// listener, or an allowlist of ports; junk and port 0 are ignored.
+    #[test]
+    fn host_network_ports_config_is_off_on_or_an_allowlist() {
+        assert_eq!(host_network_ports_for(None), HostNetworkPorts::Off);
+        assert_eq!(host_network_ports_for(Some("")), HostNetworkPorts::Off);
+        assert_eq!(host_network_ports_for(Some("off")), HostNetworkPorts::Off);
+        assert_eq!(host_network_ports_for(Some("nonsense")), HostNetworkPorts::Off);
+        assert_eq!(host_network_ports_for(Some("all")), HostNetworkPorts::All);
+        assert_eq!(host_network_ports_for(Some(" 1 ")), HostNetworkPorts::All);
+        assert_eq!(host_network_ports_for(Some("true")), HostNetworkPorts::All);
+        assert_eq!(host_network_ports_for(Some("8080, 9000,8080,0,70000")), HostNetworkPorts::Only([8080, 9000].into_iter().collect()));
+    }
+
+    /// #1405: discovered ports become loopback-only bindings, once each, and
+    /// an allowlist limits them; off produces none.
+    #[test]
+    fn host_network_bindings_forward_to_the_macs_loopback_only() {
+        let reach = [53, 1026, 1038, 1039, 1042, 8080, 9000, 8080, 0];
+        assert!(host_network_bindings(&reach, &HostNetworkPorts::Off).is_empty());
+        let all = host_network_bindings(&reach, &HostNetworkPorts::All);
+        assert_eq!(all.iter().map(|b| (b.container_port, b.proto.as_str(), b.host_ip.as_str(), b.host_port)).collect::<Vec<_>>(), vec![(8080, "tcp", "127.0.0.1", 8080), (9000, "tcp", "127.0.0.1", 9000)]);
+        let only = host_network_bindings(&reach, &HostNetworkPorts::Only([9000].into_iter().collect()));
+        assert_eq!(only.len(), 1);
+        assert_eq!((only[0].container_port, only[0].host_ip.as_str(), only[0].host_port), (9000, "127.0.0.1", 9000));
+    }
 
     /// A network's `host_binding_ipv4` is used only by a binding that names
     /// no address: an explicit one (0.0.0.0 too) wins; 0.0.0.0 as the default

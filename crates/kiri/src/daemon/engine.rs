@@ -734,6 +734,15 @@ pub fn nested_virtualization() -> bool {
     nested_virtualization_for(env.as_deref(), vm_nested_virtualization_config())
 }
 
+/// Opt-in for automatically forwarding `--network host` TCP listeners to the
+/// Mac's loopback (#1405): `KIRI_HOST_NETWORK_PORTS`, else off. macOS only.
+pub fn host_network_ports() -> super::ports::HostNetworkPorts {
+    if !cfg!(target_os = "macos") {
+        return super::ports::HostNetworkPorts::Off;
+    }
+    super::ports::host_network_ports_for(std::env::var("KIRI_HOST_NETWORK_PORTS").ok().as_deref())
+}
+
 /// Whether this host supports nested virtualization for the VM.
 pub fn nested_virtualization_supported() -> bool {
     kiri_vmm::nested_virtualization_supported()
@@ -7110,7 +7119,9 @@ impl Engine {
 
     /// `docker start`: also clears a previous `stop`, as Docker does.
     pub fn start(&self, key: &str) -> Result<(), Error> {
-        self.start_inner(key, Start::User)
+        self.start_inner(key, Start::User)?;
+        self.auto_forward_ports(key);
+        Ok(())
     }
 
     fn start_inner(&self, key: &str, reason: Start) -> Result<(), Error> {
@@ -9531,6 +9542,41 @@ impl Engine {
             return Ok((Vec::new(), [reach, local].concat()));
         }
         Ok((reach, local))
+    }
+
+    /// Kiri's own: publish a `--network host` container's listening TCP ports
+    /// on the Mac's loopback when `KIRI_HOST_NETWORK_PORTS` opts in (#1405).
+    /// Explicit `-p` bindings win; a failure never fails a start.
+    pub fn auto_forward_ports(&self, key: &str) {
+        let allow = host_network_ports();
+        if allow == super::ports::HostNetworkPorts::Off {
+            return;
+        }
+        let Ok(id) = self.resolve(key) else { return };
+        let (mode, declared) = self.lock().containers.get(&id).map(|c| (c.spec.network_mode.clone(), !c.spec.ports.is_empty())).unwrap_or_default();
+        if mode != "host" || declared {
+            return;
+        }
+        // A server can start listening just after its container is running;
+        // give it a few short tries without holding any lock between them.
+        let mut ports = Vec::new();
+        for attempt in 0..4 {
+            if let Ok((reach, _)) = self.listening(&id) {
+                ports = super::ports::host_network_bindings(&reach, &allow);
+                if !ports.is_empty() {
+                    break;
+                }
+            }
+            if attempt < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        if ports.is_empty() {
+            return;
+        }
+        if let Err(e) = self.set_ports(&id, ports) {
+            crate::diag::warn!("host-network listeners not forwarded", id = &id[..id.len().min(12)], error = format!("{e:?}"));
+        }
     }
 
     /// `docker rename`.
