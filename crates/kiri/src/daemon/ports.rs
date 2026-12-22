@@ -1308,6 +1308,28 @@ fn is_non_default_ipv4_loopback(ip: &str) -> bool {
     ip.parse::<std::net::Ipv4Addr>().is_ok_and(|v4| v4.is_loopback() && v4 != std::net::Ipv4Addr::LOCALHOST)
 }
 
+/// Whether a listener on `bound_ip` (what `Forwards::bound` recorded) and a
+/// bind attempt on `ip` can clash. A wildcard covers concrete addresses of
+/// its own family only: `0.0.0.0` and `::` are different listeners, and two
+/// different concrete addresses never share a port.
+pub fn bound_ip_overlaps(bound_ip: &str, ip: &str) -> bool {
+    fn bare(s: &str) -> &str {
+        s.trim_start_matches('[').trim_end_matches(']')
+    }
+    let (a, b) = (bare(bound_ip), bare(ip));
+    if a == b {
+        return true;
+    }
+    let wildcard = |s: &str| s == "0.0.0.0" || s == "::";
+    if !wildcard(a) && !wildcard(b) {
+        return false;
+    }
+    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+        (Ok(a), Ok(b)) => a.is_ipv4() == b.is_ipv4(),
+        _ => false,
+    }
+}
+
 fn format_bind_error(
     e: io::Error,
     shown_ip: &str,
@@ -1487,9 +1509,26 @@ fn publish_linux_host<T, U>(
 /// one accept thread per listener. `default_ip` is the address a binding
 /// with none of its own listens on (the network's `host_binding_ipv4`).
 pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4], default_ip: Option<IpAddr>) -> io::Result<Forwards> {
-    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets())
+    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), &|_port, _proto, _ip| None)
 }
 
+/// `start`, with the engine's answer to which of its containers holds a port
+/// that is in use. `ports.rs` does not know about containers: the caller
+/// passes a resolver, and `holder()` stays the fallback for a program outside
+/// Kiri. The resolver sees (host port, protocol, bind address).
+pub fn start_with_holder(
+    vm: Arc<VmLink>,
+    id: &str,
+    bindings: &[Binding],
+    target_ip: [u8; 4],
+    default_ip: Option<IpAddr>,
+    resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
+) -> io::Result<Forwards> {
+    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), resolve_holder)
+}
+
+// Test entry: the endpoint check's inputs and the holder resolver stay explicit.
+#[allow(clippy::too_many_arguments)]
 fn start_checked(
     vm: Arc<VmLink>,
     id: &str,
@@ -1498,6 +1537,7 @@ fn start_checked(
     default_ip: Option<IpAddr>,
     target_internal: bool,
     internal_subnets: &[([u8; 4], u8)],
+    resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
 ) -> io::Result<Forwards> {
     check_open_endpoint(target_ip, target_internal, internal_subnets)?;
     let in_wsl = super::binds::wsl().is_some();
@@ -1520,8 +1560,11 @@ fn start_checked(
             let addr = host_addr(&ip, port)?;
             let taken = |e: io::Error| {
                 let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.clone() };
-                // Docker's words, then who has the port when it is not Kiri.
-                let by = (e.kind() == io::ErrorKind::AddrInUse).then(|| holder(b.host_port, b.proto == "udp")).flatten();
+                // Docker's words, then who has the port: one of our own
+                // containers first, else the program outside Kiri.
+                let by = (e.kind() == io::ErrorKind::AddrInUse)
+                    .then(|| resolve_holder(b.host_port, &b.proto, &ip).or_else(|| holder(b.host_port, b.proto == "udp")))
+                    .flatten();
                 format_bind_error(e, &shown, &ip, b.host_port, by.as_deref(), cfg!(target_os = "macos"), shared_nat_active())
             };
             let is_udp = b.proto == "udp";
@@ -7291,6 +7334,10 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert!(msg_other.contains("(in use by dnsmasq)"), "{msg_other}");
         assert!(!msg_other.contains("--shared-nat off"), "{msg_other}");
 
+        let msg_container = super::format_bind_error(e_in_use(), "0.0.0.0", "0.0.0.0", 8000, Some("container \"api\""), true, false).to_string();
+        assert!(msg_container.contains("port is already allocated"), "{msg_container}");
+        assert!(msg_container.contains("(in use by container \"api\")"), "{msg_container}");
+
         let msg_linux = super::format_bind_error(e_in_use(), "0.0.0.0", "0.0.0.0", 53, None, false, true).to_string();
         assert!(!msg_linux.contains("--shared-nat off"), "{msg_linux}");
 
@@ -7301,6 +7348,21 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
         let err_plain = super::format_bind_error(e_notavail(), "192.168.1.99", "192.168.1.99", 53, None, true, false);
         assert_eq!(err_plain.raw_os_error(), Some(libc::EADDRNOTAVAIL));
+    }
+
+    /// A port held by one of our containers clashes with a bind on the same
+    /// address family only; IPv4 and IPv6 wildcards are separate listeners.
+    #[test]
+    fn bound_ip_overlaps_only_with_its_own_family() {
+        assert!(super::bound_ip_overlaps("0.0.0.0", "0.0.0.0"));
+        assert!(super::bound_ip_overlaps("0.0.0.0", "127.0.0.1"));
+        assert!(super::bound_ip_overlaps("127.0.0.1", "0.0.0.0"));
+        assert!(super::bound_ip_overlaps("::", "::1"));
+        assert!(super::bound_ip_overlaps("::1", "[::]"));
+        assert!(super::bound_ip_overlaps("127.0.0.1", "127.0.0.1"));
+        assert!(!super::bound_ip_overlaps("0.0.0.0", "::"));
+        assert!(!super::bound_ip_overlaps("::", "127.0.0.1"));
+        assert!(!super::bound_ip_overlaps("127.0.0.1", "192.168.1.9"));
     }
 
     #[test]
