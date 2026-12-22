@@ -1818,6 +1818,54 @@ pub fn listening(pid: libc::pid_t) -> Vec<String> {
     out
 }
 
+/// The LISTEN sockets of `pid`'s network namespace (the VM's own, for a
+/// `--network host` container) that are held by a process of one of
+/// `containers`, each `(container id, its cgroup directory)`: `id \t line`.
+/// A socket is the container's whose cgroup holds a process with it open,
+/// found from the socket's inode in `/proc/<pid>/fd`. What no container
+/// holds is left out: the agent's own listeners (DNS, the relays), which
+/// share that namespace. So the host has no ports of ours to skip.
+pub fn host_listeners(pid: libc::pid_t, containers: &[(String, std::path::PathBuf)]) -> Vec<String> {
+    let lines = listening(pid);
+    let wanted: std::collections::HashSet<u64> = lines.iter().filter_map(|l| socket_inode(l)).collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut owner: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    for (id, dir) in containers {
+        let mut pids = Vec::new();
+        super::cgroup::pids(dir, &mut pids);
+        for pid in pids {
+            for inode in held_socket_inodes(pid) {
+                if wanted.contains(&inode) {
+                    owner.entry(inode).or_insert_with(|| id.clone());
+                }
+            }
+        }
+    }
+    attributed(&lines, &owner)
+}
+
+/// The inode of a socket line: the tenth field the kernel writes.
+fn socket_inode(line: &str) -> Option<u64> {
+    line.split_whitespace().nth(9).and_then(|i| i.parse().ok())
+}
+
+/// The sockets a process has open, by inode, from its `fd` entries.
+fn held_socket_inodes(pid: libc::pid_t) -> Vec<u64> {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .filter_map(|target| target.to_str().and_then(|t| t.strip_prefix("socket:[")).and_then(|t| t.strip_suffix(']')).and_then(|t| t.parse().ok()))
+        .collect()
+}
+
+/// `id \t line` for each line whose socket `owner` names.
+fn attributed(lines: &[String], owner: &std::collections::HashMap<u64, String>) -> Vec<String> {
+    lines.iter().filter_map(|l| socket_inode(l).and_then(|i| owner.get(&i)).map(|id| format!("{id}\t{l}"))).collect()
+}
+
 /// Routes `dst/prefix` through `via` in the VM, or removes that route: how
 /// the host's relay reaches a Kubernetes node's pods and services.
 pub fn route(dst: [u8; 4], prefix: u8, via: [u8; 4], add: bool) -> io::Result<()> {
@@ -1858,6 +1906,28 @@ mod tests {
         let defaults = vec!["eth0".to_owned(), "tailscale0".to_owned(), "vmbr0".to_owned()];
         assert_eq!(collect_foreign_bridges(&dir, &defaults), vec!["br-1234", "docker0", "virbr0"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A LISTEN line is the container's that holds its socket; the agent's
+    /// own listeners in the same namespace have no owner and are left out.
+    #[test]
+    fn host_listeners_name_the_container_holding_each_socket() {
+        let line = |inode: &str| format!("   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {inode} 2");
+        let lines = [line("301"), line("302"), line("303")];
+        let owner = [(301u64, "web".to_owned()), (303, "api".to_owned())].into_iter().collect();
+        assert_eq!(attributed(&lines, &owner), [format!("web\t{}", lines[0]), format!("api\t{}", lines[2])]);
+        assert!(attributed(&lines, &Default::default()).is_empty());
+    }
+
+    /// A process's open sockets are read from its `fd` entries.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn held_socket_inodes_lists_what_the_process_has_open() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(held_socket_inodes(libc::pid_t::try_from(std::process::id()).unwrap()).iter().any(|inode| {
+            std::fs::read_to_string("/proc/self/net/tcp").unwrap().lines().any(|l| socket_inode(l) == Some(*inode))
+        }));
+        drop(listener);
     }
 
     fn up(veth: &str, v4: bool, v6: bool) -> Uplink {

@@ -842,6 +842,31 @@ pub fn fast_cores() -> bool {
     fast_cores_for(env.as_deref(), vm_fast_cores_config())
 }
 
+/// Configured `host_network_ports` from `vm.json`, if present (#1405).
+pub fn vm_host_network_ports_config() -> Option<super::ports::HostNetworkPorts> {
+    resources()["host_network_ports"].as_str().map(|s| super::ports::host_network_ports_for(Some(s)))
+}
+
+/// Explicit `KIRI_HOST_NETWORK_PORTS` override from the environment.
+pub fn host_network_ports_env() -> Option<String> {
+    std::env::var("KIRI_HOST_NETWORK_PORTS").ok().filter(|v| !v.trim().is_empty())
+}
+
+pub fn host_network_ports_for(env: Option<&str>, configured: Option<super::ports::HostNetworkPorts>) -> super::ports::HostNetworkPorts {
+    env.map(|raw| super::ports::host_network_ports_for(Some(raw))).or(configured).unwrap_or(super::ports::HostNetworkPorts::Off)
+}
+
+/// Which TCP ports of `--network host` containers are forwarded to the Mac's
+/// loopback (`KIRI_HOST_NETWORK_PORTS`, else `vm.json`'s
+/// `host_network_ports`, else none) (#1405). On macOS only: a Linux host
+/// shares its network with such a container, which needs no forward.
+pub fn host_network_ports() -> super::ports::HostNetworkPorts {
+    if !cfg!(target_os = "macos") {
+        return super::ports::HostNetworkPorts::Off;
+    }
+    host_network_ports_for(host_network_ports_env().as_deref(), vm_host_network_ports_config())
+}
+
 /// The most swap Settings → Resources offers, in MiB.
 pub const MAX_SWAP_MIB: u64 = 16 << 10;
 
@@ -3146,6 +3171,42 @@ type NetAttachFn = Box<dyn Fn(&str, u32, &str, [u8; 4]) -> io::Result<()> + Send
 #[cfg(test)]
 type NetPublishFn = Box<dyn Fn(&str, &[super::ports::Binding], [u8; 4], Option<std::net::IpAddr>) -> io::Result<super::ports::Forwards> + Send + Sync>;
 
+/// #1405: a `--network host` container's port while the container runs.
+enum HostPortForward {
+    /// Forwarded to the same port on the Mac's loopback.
+    Bound(Box<super::ports::Forwards>),
+    /// The Mac's port is taken: tried again once `retry_at` has passed, so
+    /// it is forwarded by itself when the program holding it is done. The
+    /// other ports are forwarded all the while.
+    Skipped { retry_at: std::time::Instant, reason: String },
+}
+
+/// #1405: by container id, then by Mac port, the forwards of `--network host`
+/// containers.
+type HostPorts = HashMap<String, std::collections::BTreeMap<u16, HostPortForward>>;
+
+/// The forward in a `HostPortForward`, to let go of: nothing to drop for a
+/// port that was skipped.
+fn released(f: HostPortForward) -> Option<super::ports::Forwards> {
+    match f {
+        HostPortForward::Bound(fw) => Some(*fw),
+        HostPortForward::Skipped { .. } => None,
+    }
+}
+
+/// How soon the Mac's port that was taken is tried again (#1405).
+const HOST_PORT_RETRY: Duration = Duration::from_secs(5);
+/// How often running `--network host` containers are asked what they listen
+/// on (#1405): a server may bind long after its container started.
+const HOST_PORT_POLL: Duration = Duration::from_secs(1);
+
+/// #1405: whether the engine forwards a running container's ports itself: a
+/// Docker container on host networking with no `-p` of its own. With `-p`
+/// the ports are as declared, and nothing is added.
+fn forwards_host_ports(c: &Container) -> bool {
+    c.status == Status::Running && c.spec.owner.is_none() && c.spec.network_mode == "host" && !c.spec.left_all_networks && c.spec.ports.is_empty()
+}
+
 #[cfg(test)]
 pub(super) struct GuestNetFixture {
     pub attach: NetAttachFn,
@@ -3546,6 +3607,10 @@ pub struct Engine {
     /// Kubernetes LoadBalancer services published on the Mac's localhost:
     /// (port, protocol) → its forward.
     k8s_lb: Mutex<HashMap<(u16, String), super::ports::Forwards>>,
+    /// #1405: the ports of running `--network host` containers forwarded to
+    /// the Mac's loopback: container id → Mac port → its state. Kept apart
+    /// from `Container::forwards`, which are the `-p` ones.
+    host_ports: Mutex<HostPorts>,
     /// The cluster's pod and service ranges routed to the node, in which VM
     /// (its link's address) and through which node address.
     k8s_routes: Mutex<Option<(usize, [u8; 4])>>,
@@ -3837,6 +3902,7 @@ impl Engine {
             bus: Arc::default(),
             stopping_ops: Mutex::new(HashMap::new()),
             k8s_lb: Mutex::new(HashMap::new()),
+            host_ports: Mutex::new(HashMap::new()),
             k8s_routes: Mutex::new(None),
             k8s_fwd: Mutex::new(HashMap::new()),
             owned: Mutex::default(),
@@ -3890,6 +3956,7 @@ impl Engine {
         engine.start_sleeper();
         engine.start_clock();
         engine.start_k8s_lb();
+        engine.start_host_network_ports();
         #[cfg(target_os = "macos")]
         super::watch::start(Arc::downgrade(&engine));
         #[cfg(target_os = "linux")]
@@ -4740,6 +4807,135 @@ impl Engine {
         let code = self.with_exec(&id, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
         self.forget_exec(&id);
         Ok((code, String::from_utf8_lossy(&out).into_owned()))
+    }
+
+    /// #1405: asks now, then every `HOST_PORT_POLL`, what the running
+    /// `--network host` containers listen on, and forwards each port to the
+    /// same port on the Mac's loopback. Only while there is a container to
+    /// ask or a port forwarded: an engine at rest asks the VM nothing.
+    fn start_host_network_ports(self: &Arc<Self>) {
+        // Not in a unit test: its engine has no VM, and the rounds would
+        // undo what a test sets up by hand.
+        if !cfg!(target_os = "macos") || cfg!(test) {
+            return;
+        }
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("kiri-hostnet-ports".into()).spawn(move || loop {
+            std::thread::sleep(HOST_PORT_POLL);
+            let Some(engine) = me.upgrade() else { return };
+            let busy = engine.lock().containers.values().any(forwards_host_ports) || !engine.host_ports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            if busy {
+                engine.reconcile_host_network_ports();
+            }
+        });
+    }
+
+    /// Brings the forwarded ports of `--network host` containers (#1405) in
+    /// line with what they listen on now, per Settings → Resources. A server
+    /// that binds late is forwarded when it does; a port the Mac has taken
+    /// is left to be tried again, and does not hold up the other ports.
+    pub fn reconcile_host_network_ports(&self) {
+        let allow = host_network_ports();
+        let Some(vm) = self.awake() else {
+            // Asleep: nothing of ours reaches the VM any more.
+            self.reconcile_host_network_ports_with(allow, Ok(Vec::new()), None);
+            return;
+        };
+        // An older agent can't say: nothing changes this round.
+        let listeners = if allow == super::ports::HostNetworkPorts::Off { Ok(Vec::new()) } else { vm.host_listening() };
+        self.reconcile_host_network_ports_with(allow, listeners, Some(&vm));
+    }
+
+    /// `reconcile_host_network_ports` with what the guest said (container id,
+    /// its LISTEN lines) and the link to relay through. No lock but its own
+    /// is held while a port is bound, and none while a forward is dropped:
+    /// that joins its threads.
+    fn reconcile_host_network_ports_with(&self, allow: super::ports::HostNetworkPorts, listeners: Result<Vec<(String, Vec<String>)>, io::Error>, vm: Option<&Arc<VmLink>>) {
+        // Not answered (an older agent, a busy guest): what is forwarded stays.
+        let Ok(listeners) = listeners else {
+            crate::diag::warn!("host-network listeners not read", error = listeners.as_ref().unwrap_err());
+            return;
+        };
+        let candidates: Vec<String> = self.lock().containers.values().filter(|c| forwards_host_ports(c)).map(|c| c.id.clone()).collect();
+        let wanted: HashMap<String, Vec<u16>> = listeners
+            .into_iter()
+            .filter(|(id, _)| candidates.contains(id))
+            .map(|(id, lines)| {
+                let (reach, _) = super::ports::listening(&lines, true);
+                (id, reach.into_iter().filter(|p| allow.allows(*p)).collect())
+            })
+            .collect();
+        let now = std::time::Instant::now();
+        let mut dropped = Vec::new();
+        let to_bind: Vec<(String, u16, String)> = {
+            let mut ports = self.host_ports.lock().unwrap_or_else(|e| e.into_inner());
+            ports.retain(|id, by_port| {
+                match wanted.get(id) {
+                    // Stopped, removed, or given `-p` of its own.
+                    None => {
+                        dropped.extend(std::mem::take(by_port).into_values().filter_map(released));
+                        false
+                    }
+                    Some(want) => {
+                        let gone: Vec<u16> = by_port.keys().filter(|p| !want.contains(p)).copied().collect();
+                        dropped.extend(gone.into_iter().filter_map(|p| by_port.remove(&p)).filter_map(released));
+                        true
+                    }
+                }
+            });
+            let mut to_bind = Vec::new();
+            for (id, want) in &wanted {
+                let by_port = ports.entry(id.clone()).or_default();
+                for port in want {
+                    let said = match by_port.get_mut(port) {
+                        None => Some(String::new()),
+                        Some(HostPortForward::Bound(_)) => None,
+                        Some(HostPortForward::Skipped { retry_at, .. }) if *retry_at > now => None,
+                        Some(HostPortForward::Skipped { retry_at: _, reason }) => Some(std::mem::take(reason)),
+                    };
+                    let Some(said) = said else { continue };
+                    // Claimed for this round, whatever comes of it.
+                    by_port.insert(*port, HostPortForward::Skipped { retry_at: now + HOST_PORT_RETRY, reason: String::new() });
+                    to_bind.push((id.clone(), *port, said));
+                }
+            }
+            to_bind
+        };
+        // A container with nothing forwarded has no entry.
+        self.host_ports.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, by_port| !by_port.is_empty());
+        drop(dropped);
+        for (id, port, said) in to_bind {
+            // One port at a time: a clash ends this one alone.
+            let result = self.start_container_ports(vm, &id, &[super::ports::host_network_binding(port)], [127, 0, 0, 1], None);
+            let mut ports = self.host_ports.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(by_port) = ports.get_mut(&id) else { continue };
+            match result {
+                Ok(fw) => {
+                    crate::diag::info!("host-network port forwarded", id = &id[..id.len().min(12)], at = format!("127.0.0.1:{port}"));
+                    by_port.insert(port, HostPortForward::Bound(Box::new(fw)));
+                }
+                Err(e) => {
+                    // Said once per holder, not at every try.
+                    let reason = e.to_string();
+                    if said != reason {
+                        crate::diag::warn!("host-network port not forwarded; tried again later", id = &id[..id.len().min(12)], port = port, error = &reason);
+                    }
+                    by_port.insert(port, HostPortForward::Skipped { retry_at: std::time::Instant::now() + HOST_PORT_RETRY, reason });
+                }
+            }
+        }
+    }
+
+    /// #1405: the ports of container `id` forwarded to the Mac by the engine,
+    /// as `Forwards::bound` lists them, for `docker ps`, `inspect` and
+    /// `docker port`.
+    pub(super) fn host_network_ports_bound(&self, id: &str) -> Vec<(super::ports::Binding, String, u16)> {
+        self.host_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|by_port| by_port.values().filter_map(|f| match f { HostPortForward::Bound(fw) => Some(fw.bound.clone()), HostPortForward::Skipped { .. } => None }).flatten().collect())
+            .unwrap_or_default()
     }
 
     /// `kiri k8s`: every LoadBalancer service gets its port on the Mac's
@@ -7731,7 +7927,13 @@ impl Engine {
 
     /// `docker start`: also clears a previous `stop`, as Docker does.
     pub fn start(&self, key: &str) -> Result<(), Error> {
-        self.start_inner(key, Start::User)
+        self.start_inner(key, Start::User)?;
+        // A `--network host` container's ports are forwarded from the moment
+        // it runs; those of a server that binds later, by the next round.
+        if self.resolve(key).is_ok_and(|id| self.lock().containers.get(&id).is_some_and(forwards_host_ports)) {
+            self.reconcile_host_network_ports();
+        }
+        Ok(())
     }
 
     fn start_inner(&self, key: &str, reason: Start) -> Result<(), Error> {
@@ -17390,6 +17592,112 @@ mod internal_port_isolation_tests {
 
     fn http_binding(host_port: u16) -> Binding {
         Binding { container_port: 80, proto: "tcp".into(), host_ip: String::new(), host_port }
+    }
+
+    /// #1405: `KIRI_HOST_NETWORK_PORTS` in the daemon's environment sets the
+    /// forwarded ports in place of the saved setting; with neither, none.
+    #[test]
+    fn host_network_ports_come_from_the_environment_then_the_setting() {
+        use super::super::ports::HostNetworkPorts;
+        let list = HostNetworkPorts::Only([8080, 9000].into_iter().collect());
+        assert_eq!(host_network_ports_for(None, None), HostNetworkPorts::Off);
+        assert_eq!(host_network_ports_for(None, Some(list.clone())), list);
+        assert_eq!(host_network_ports_for(Some("off"), Some(list.clone())), HostNetworkPorts::Off);
+        assert_eq!(host_network_ports_for(Some("9000"), Some(HostNetworkPorts::All)), HostNetworkPorts::Only([9000].into_iter().collect()));
+    }
+
+    /// #1405: each port of a `--network host` container is forwarded on its
+    /// own. One the Mac has taken is left for later without holding up the
+    /// others, and is forwarded once it is free; a port no longer listened
+    /// on, or the whole setting off, releases what was forwarded.
+    #[test]
+    fn host_network_ports_are_forwarded_one_port_at_a_time() {
+        use super::super::ports::{HostNetworkPorts, host_network_binding};
+        let (engine, id, dir) = setup_engine("hostnet-ports", &[], "host", vec![]);
+        let tried = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let tried_c = tried.clone();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_c = dropped.clone();
+        engine
+            .guest_net_fixture
+            .set(GuestNetFixture {
+                attach: Box::new(|_, _, _, _| Ok(())),
+                detach: Box::new(|_, _, _, _| Ok(())),
+                publish: Box::new(move |_, ports, target, _| {
+                    assert_eq!((ports.len(), target), (1, [127, 0, 0, 1]));
+                    let port = ports[0].host_port;
+                    assert_eq!(ports[0], host_network_binding(port));
+                    tried_c.lock().unwrap().push(port);
+                    if port == 8081 {
+                        return Err(io::Error::new(io::ErrorKind::AddrInUse, "Bind for 127.0.0.1:8081 failed: port is already allocated (in use by container \"other\")"));
+                    }
+                    let dropped_c = dropped_c.clone();
+                    Ok(super::super::ports::Forwards::test_dummy_for([127, 0, 0, 1], vec![(ports[0].clone(), "127.0.0.1".into(), port)], None, move || {
+                        dropped_c.fetch_add(1, Ordering::SeqCst);
+                    }))
+                }),
+            })
+            .ok()
+            .unwrap();
+        engine.set_status(&id, Status::Running);
+        let listening = |ports: &[u16]| Ok(vec![(id.clone(), ports.iter().map(|p| format!("   0: 00000000:{p:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 303 2")).collect())]);
+        let forwarded = || engine.host_network_ports_bound(&id).iter().map(|(_, _, port)| *port).collect::<Vec<u16>>();
+
+        // Late binding: a port is forwarded in the round that first sees it.
+        engine.reconcile_host_network_ports_with(HostNetworkPorts::All, listening(&[8080]), None);
+        assert_eq!(forwarded(), [8080]);
+        engine.reconcile_host_network_ports_with(HostNetworkPorts::All, listening(&[8080, 9000]), None);
+        assert_eq!(forwarded(), [8080, 9000]);
+        assert_eq!(*tried.lock().unwrap(), [8080, 9000]);
+
+        // A port the Mac has taken is skipped; the others stay forwarded.
+        engine.reconcile_host_network_ports_with(HostNetworkPorts::All, listening(&[8080, 8081, 9000]), None);
+        assert_eq!(*tried.lock().unwrap(), [8080, 9000, 8081]);
+        assert_eq!(forwarded(), [8080, 9000]);
+        // Not tried again at once, but once its time comes.
+        engine.reconcile_host_network_ports_with(HostNetworkPorts::All, listening(&[8080, 8081, 9000]), None);
+        assert_eq!(tried.lock().unwrap().len(), 3);
+        {
+            let mut ports = engine.host_ports.lock().unwrap();
+            let Some(HostPortForward::Skipped { retry_at, .. }) = ports.get_mut(&id).unwrap().get_mut(&8081) else { panic!("8081 is the skipped one") };
+            *retry_at = std::time::Instant::now();
+        }
+        engine.reconcile_host_network_ports_with(HostNetworkPorts::All, listening(&[8080, 8081, 9000]), None);
+        assert_eq!(tried.lock().unwrap().len(), 4);
+
+        // No longer listened on: released by itself.
+        engine.reconcile_host_network_ports_with(HostNetworkPorts::All, listening(&[9000]), None);
+        assert_eq!(forwarded(), [9000]);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+        // The setting limits what is forwarded, and off releases the rest.
+        engine.reconcile_host_network_ports_with(HostNetworkPorts::Only([9000, 8080].into_iter().collect()), listening(&[8080, 9000]), None);
+        assert_eq!(forwarded(), [8080, 9000]);
+        engine.reconcile_host_network_ports_with(HostNetworkPorts::Off, listening(&[8080, 9000]), None);
+        assert!(forwarded().is_empty());
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
+        assert!(engine.host_ports.lock().unwrap().is_empty());
+
+        // `-p` of its own: the engine leaves its ports alone.
+        {
+            let mut st = engine.lock();
+            st.containers.get_mut(&id).unwrap().spec.ports = vec![http_binding(8080)];
+        }
+        engine.reconcile_host_network_ports_with(HostNetworkPorts::All, listening(&[8080]), None);
+        assert!(forwarded().is_empty());
+        // Nor is a stopped one asked about.
+        {
+            let mut st = engine.lock();
+            st.containers.get_mut(&id).unwrap().spec.ports = Vec::new();
+        }
+        engine.set_status(&id, Status::Exited);
+        engine.reconcile_host_network_ports_with(HostNetworkPorts::All, listening(&[8080]), None);
+        assert!(forwarded().is_empty());
+        // (8080 and 9000, 8081 twice, then 8080 again once it was allowed.)
+        assert_eq!(*tried.lock().unwrap(), [8080, 9000, 8081, 8081, 8080]);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -153,7 +153,18 @@ sys_names() { local out='' s; for s in ${1//,/ }; do out="${out:+$out and }$(sys
 # there, else the reason. `needs WHAT` skips a check while it is missing;
 # KIRI_TEST_STRICT=1 (for runs meant to have everything) fails it instead.
 # shellcheck disable=SC2034 # read through `missing`
-NO_TTY='' NO_BUILDX='' NO_FINDER='' NO_AMD64='' NO_HOMES_DIR=''
+NO_TTY='' NO_BUILDX='' NO_FINDER='' NO_AMD64='' NO_HOMES_DIR='' NO_HOSTNET_PORTS=''
+# #1405: Settings → Resources → Host network ports says which ports of
+# --network host containers reach the Mac's localhost (KIRI_HOST_NETWORK_PORTS
+# sets it for the daemon too). The checks below use 19021 and 19022 of their
+# own, and skip (or say why, under KIRI_TEST_STRICT=1) on an engine that
+# forwards neither.
+# shellcheck disable=SC2034 # read through `missing`
+NO_HOSTNET_PORTS="the engine forwards neither port 19021 nor 19022 of --network host containers (Settings → Resources → Host network ports, or KIRI_HOST_NETWORK_PORTS)"
+HP_SET=$(curl -s -m 5 --unix-socket "$SOCK" http://d/kiri/resources 2>/dev/null | tr -d ' ' | grep -o '"host_network_ports":"[^"]*"' | cut -d'"' -f4)
+case ",$HP_SET," in
+  *,all,*|*,19021,19022,*) NO_HOSTNET_PORTS='' ;;
+esac
 # A terminal: macOS's BSD script (util-linux's takes other arguments), else
 # a small pty helper in Python.
 if [ "$(uname -s)" = Darwin ] && command -v script >/dev/null; then PTY="script -q /dev/null"
@@ -1341,6 +1352,65 @@ else
   only linux,wsl t host-internal-not-loopback "Connection refused" $D run --rm alpine wget -qO- -T 3 http://host.docker.internal:18998/
 fi
 kill "$HTTP_PID" "$UDP_PID" ${HTTP_LO_PID:+"$HTTP_LO_PID"}; rm -rf "$HTTP_DIR"
+
+# #1405: what a --network host container listens on reaches the Mac's
+# localhost at the same port. The engine finds the ports itself, each time
+# round, and forwards each on its own. The containers declare no -p at all,
+# as tools generating definitions for native Linux do. Ports 19021-19024 are
+# the suite's own, nowhere else.
+section "host-network ports (#1405)"
+only mac
+needs hostnet-ports
+HP_AUTO=19021 HP_LATE=19022 HP_FREE=19021 HP_BUSY=19022 HP_EXPLICIT=19023 HP_OTHER=19024
+$D rm -f hnports-auto hnports-late hnports-explicit hnports-busy >/dev/null 2>&1
+$D run -d --name hnports-auto --network host busybox:1.36 \
+  sh -c "echo HOSTNET-PORTS-AUTO > /tmp/index.html; exec httpd -f -p $HP_AUTO -h /tmp" >/dev/null
+ready "http://127.0.0.1:$HP_AUTO/"
+t hostnet-ports-auto-loopback "HOSTNET-PORTS-AUTO" curl -s -m 5 "http://127.0.0.1:$HP_AUTO/"
+t hostnet-ports-loopback-only "$HP_AUTO/tcp -> 127.0.0.1:$HP_AUTO" $D port hnports-auto
+# Host networking shares the VM's network namespace with the engine's own
+# DNS and relay listeners. Only a container's own sockets are forwarded.
+t hostnet-ports-no-system "ok" bash -c "$D port hnports-auto | grep -qE '^(53|1026|1038|1039|1042)/tcp ' && echo leaked || echo ok"
+$D rm -f hnports-auto >/dev/null
+# Gone with its container, within a round.
+code hostnet-ports-gone 7 bash -c "for _ in \$(seq 40); do curl -s -m 1 -o /dev/null 'http://127.0.0.1:$HP_AUTO/' || exit 7; sleep 0.2; done; exit 0"
+# An explicit -p is the container's own: nothing automatic is added to it.
+$D run -d --name hnports-explicit --network host -p $HP_EXPLICIT:$HP_OTHER busybox:1.36 \
+  sh -c "echo HOSTNET-PORTS-EXPLICIT > /tmp/index.html; exec httpd -f -p $HP_OTHER -h /tmp" >/dev/null
+t hostnet-ports-explicit-wins "HOSTNET-PORTS-EXPLICIT" curl -s -m 5 "http://127.0.0.1:$HP_EXPLICIT/"
+t hostnet-ports-explicit-no-auto "ok" bash -c "$D port hnports-explicit | grep -qE '^$HP_OTHER/tcp -> 127.0.0.1:$HP_OTHER' && echo auto-leaked || echo ok"
+$D rm -f hnports-explicit >/dev/null
+# A server that binds long after its container started is forwarded when it
+# does, with nothing asked of the user.
+$D run -d --name hnports-late --network host python:3.13-alpine \
+  sh -c "sleep 3; echo HOSTNET-PORTS-LATE > /tmp/index.html; cd /tmp && exec python3 -m http.server $HP_LATE --bind 0.0.0.0" >/dev/null
+ready "http://127.0.0.1:$HP_LATE/"
+t hostnet-ports-late-bind "HOSTNET-PORTS-LATE" curl -s -m 5 "http://127.0.0.1:$HP_LATE/"
+$D rm -f hnports-late >/dev/null
+# One port the Mac has taken holds up no other: the free one is forwarded
+# and the taken one left out, until the Mac's program lets go of it.
+HP_DIR=$(mktemp -d)
+echo HOSTNET-PORTS-MAC > "$HP_DIR/index.html"
+# The Mac's own server takes the port, once nothing listens on it any more
+# (the check before's forward goes a moment after its container).
+for _ in $(seq 50); do LC_ALL=C lsof -nP -iTCP:$HP_BUSY -sTCP:LISTEN >/dev/null 2>&1 || break; sleep 0.2; done
+python3 -m http.server $HP_BUSY --bind 127.0.0.1 --directory "$HP_DIR" >/dev/null 2>&1 & HP_PID=$!
+ready "http://127.0.0.1:$HP_BUSY/"
+$D run -d --name hnports-busy --network host busybox:1.36 \
+  sh -c "echo HOSTNET-PORTS-BUSY > /tmp/index.html; httpd -f -p $HP_FREE -h /tmp & exec httpd -f -p $HP_BUSY -h /tmp" >/dev/null
+ready "http://127.0.0.1:$HP_FREE/"
+t hostnet-ports-busy-skipped "HOSTNET-PORTS-MAC" curl -s -m 5 "http://127.0.0.1:$HP_BUSY/"
+t hostnet-ports-busy-others-forwarded "HOSTNET-PORTS-BUSY" curl -s -m 5 "http://127.0.0.1:$HP_FREE/"
+t hostnet-ports-busy-not-listed "ok" bash -c "$D port hnports-busy | grep -qE '^$HP_BUSY/tcp ' && echo listed || echo ok"
+kill "$HP_PID" 2>/dev/null; wait "$HP_PID" 2>/dev/null
+ready "http://127.0.0.1:$HP_BUSY/"
+t hostnet-ports-busy-retried "HOSTNET-PORTS-BUSY" curl -s -m 5 "http://127.0.0.1:$HP_BUSY/"
+$D rm -f hnports-busy >/dev/null; rm -rf "$HP_DIR"
+# The setting itself: reported with the engine's resources, and checked.
+section "host-network port setting (#1405)"
+HP_RES="curl -s -m 5 --unix-socket $(printf %q "$SOCK")"
+t hostnet-setting-reported "ok" bash -c "$HP_RES http://d/kiri/resources | grep -qE '\"host_network_ports\":\"(off|all|[0-9]+(,[0-9]+)*)\"' && echo ok || echo missing"
+t hostnet-setting-checked "400" bash -c "r=\$($HP_RES http://d/kiri/resources); $HP_RES -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d \"{\\\"cpus\\\":\$(printf %s \"\$r\" | grep -o '\"cpus\":[0-9]*' | cut -d: -f2),\\\"memory_mib\\\":\$(printf %s \"\$r\" | grep -o '\"memory_mib\":[0-9]*' | cut -d: -f2),\\\"host_network_ports\\\":\\\"nonsense\\\"}\" http://d/kiri/resources"
 
 section "container domains"
 if [ -z "$FEATURE" ]; then
