@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1627 Engine: a VM that does not boot on `auto`'s hvf backend is started on vz (#1626) (unreleased)
+- Fixes: #1626 (with the hvf backend chosen by default, a Mac where the guest resets at once under hvf started no container at all: every request answered `guest stopped before connecting: Some("guest requested system reset")` until `kiri vm set --vmm vz` was run by hand)
+- Caused by: #1613 (the default backend became hvf)
+- Caused: none known
+- Check: `crates/kiri/src/daemon/engine.rs::a_vm_that_stopped_on_auto_hvf_is_started_again_on_vz`, `crates/kiri/src/daemon/engine.rs::a_setting_that_names_hvf_is_kept_when_the_vm_does_not_boot`, `crates/kiri/src/daemon/engine.rs::a_boot_that_failed_for_another_reason_is_not_tried_again`, `crates/kiri/src/daemon/engine.rs::a_changed_setting_ends_the_fallback`, `crates/kiri/src/daemon/engine.rs::a_vm_that_stops_on_vz_too_is_reported`, `crates/kiri/src/vm_cli.rs::status_names_the_backend_the_daemon_fell_back_to`
+
 ### #1570 Networking: connecting a stopped container to its network again succeeds, as with Docker (unreleased)
 - Fixes: #1569 (`network connect` to a network the container was already on answered 409 for a created or exited container too, where Docker succeeds and changes nothing, so Testcontainers `exposeHostPorts` failed)
 - Caused: none known

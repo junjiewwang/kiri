@@ -853,6 +853,10 @@ fn info(engine: &Engine) -> Value {
         if let Some(env_vmm) = super::engine::vmm_env() {
             v["KiriVmBackendEnv"] = json!(env_vmm);
         }
+        // #1626: the daemon runs the VM on vz because `auto`'s hvf did not boot.
+        if let Some(reason) = super::engine::vmm_fallback_reason() {
+            v["KiriVmBackendFallback"] = json!(reason);
+        }
         v["KiriNestedVirtualization"] = json!(engine.nested_virtualization());
         v["KiriNestedVirtualizationConfigured"] = json!(super::engine::nested_virtualization());
         v["KiriNestedVirtualizationSupported"] = json!(super::engine::nested_virtualization_supported());

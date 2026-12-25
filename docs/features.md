@@ -106,6 +106,13 @@ Apple silicon and Intel Macs (macOS 12.3+), Windows 10 and 11 (x86-64 and Arm, t
   insecure|mirror add|remove` edit the same file; Docker Desktop's
   daemon.json is never read or changed. A registry with a self-signed
   certificate is reached only once it is listed, as with Docker
+- **VM backend** (macOS): Kiri picks the Hypervisor.framework backend
+  (`hvf`) on Apple Silicon Macs from macOS 15, and Virtualization.framework
+  (`vz`) otherwise. `kiri vm set --vmm auto|hvf|vz` and `KIRI_VMM` choose
+  one. When the choice is Kiri's and the VM stops before the guest has
+  connected on `hvf`, Kiri starts it once more on `vz` and keeps to `vz`
+  until Kiri restarts or the setting changes; `kiri vm status` says so.
+  A setting that names `hvf` is kept as it is (#1626)
 - **Proxy**: Settings → Network and `kiri proxy` (`status`, `set`, `system`,
   `off`, `import PATH`, `example`) manage the daemon's `proxy.json`
   (`~/.kiri/proxy.json` on macOS or a user-run daemon;

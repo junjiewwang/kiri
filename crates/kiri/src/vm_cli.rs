@@ -149,9 +149,16 @@ fn format_status(
 ) -> String {
     let (configured_vmm, env_vmm, hvf_supported) = vmm;
     let raw_vmm = env_vmm.or(configured_vmm);
+    // #1626: the daemon runs the VM on vz because the setting left the choice
+    // to Kiri, Kiri chose hvf, and the VM did not boot on it.
+    let fallback = info.and_then(|i| i["KiriVmBackendFallback"].as_str());
     let effective_nested = env_nested.or(configured_nested).unwrap_or(false);
     let active_nested = effective_nested && nested_supported;
-    let effective_vmm = kiri_vmm::resolve_vmm_backend(raw_vmm, hvf_supported, active_nested);
+    let effective_vmm = if fallback.is_some() {
+        "vz"
+    } else {
+        kiri_vmm::resolve_vmm_backend(raw_vmm, hvf_supported, active_nested)
+    };
     let is_auto = raw_vmm.is_none() || raw_vmm == Some("auto");
     let auto_vz_for_nested = is_auto && hvf_supported && active_nested;
     let mut out = format!("VM backend: {effective_vmm}");
@@ -180,6 +187,9 @@ fn format_status(
     }
     if raw_vmm == Some("hvf") && !hvf_supported {
         out.push_str(" - hvf unsupported on this Mac (requires Apple Silicon and macOS 15 or newer)");
+    }
+    if let Some(reason) = fallback {
+        out = format!("VM backend: vz (auto: hvf did not boot: {reason}; vz is used until Kiri restarts or the vmm setting changes)");
     }
     out.push('\n');
 
@@ -250,7 +260,7 @@ fn format_status(
                 nested_supported
             };
             let next_active_nested = effective_nested && next_nested_supported;
-            let next_effective_vmm = kiri_vmm::resolve_vmm_backend(next_vmm, hvf_supported, next_active_nested);
+            let next_effective_vmm = if fallback.is_some() { "vz" } else { kiri_vmm::resolve_vmm_backend(next_vmm, hvf_supported, next_active_nested) };
             let (next_effective_nat, next_effective_userspace) =
                 engine::effective_nat_modes(cfg_nat, cfg_userspace, next_effective_vmm == "hvf");
             let want_vmm_change = (!running_hvf && next_effective_vmm == "hvf")
@@ -704,5 +714,51 @@ mod tests {
         assert!(overridden_vz.contains("VM backend: vz (set by KIRI_VMM)\n"), "{overridden_vz}");
         assert!(overridden_vz.contains("shared NAT: off (set by KIRI_SHARED_NAT)"), "{overridden_vz}");
         assert!(overridden_vz.contains("nested virtualization: on (set by KIRI_NESTED_VIRTUALIZATION)"), "{overridden_vz}");
+    }
+
+    /// #1626: the daemon runs the VM on vz because `auto`'s hvf did not boot.
+    /// The status says so instead of asking for a restart to get hvf.
+    #[test]
+    fn status_names_the_backend_the_daemon_fell_back_to() {
+        let path = std::path::Path::new("/nonexistent/vm.json");
+        let reason = "nested virtualization needs Apple M3 or newer";
+        let info = json!({
+            "KiriVmAwake": true,
+            "KiriVmBackend": "vz",
+            "KiriVmBackendSource": "fallback",
+            "KiriVmBackendFallback": "guest requested system reset",
+            "KiriVmUplink": {"mode": "dhcp"},
+        });
+        let fell_back = format_status(
+            (None, None, true),
+            None,
+            None,
+            (None, None),
+            None,
+            None,
+            true,
+            reason,
+            path,
+            Some(&info),
+        );
+        let want = "VM backend: vz (auto: hvf did not boot: guest requested system reset; vz is used until Kiri restarts or the vmm setting changes)\n";
+        assert!(fell_back.starts_with(want), "{fell_back}");
+        assert!(!fell_back.contains("restart Kiri to apply VM backend"), "{fell_back}");
+        assert!(fell_back.contains("shared NAT: on (default)\n"), "the NAT lines are vz's: {fell_back}");
+
+        // Without the fallback, the same Mac is shown hvf by default.
+        let by_default = format_status(
+            (None, None, true),
+            None,
+            None,
+            (None, None),
+            None,
+            None,
+            true,
+            reason,
+            path,
+            None,
+        );
+        assert!(by_default.starts_with("VM backend: hvf (default)\n"), "{by_default}");
     }
 }

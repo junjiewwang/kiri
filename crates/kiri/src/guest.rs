@@ -127,6 +127,26 @@ pub struct Latency {
     pub p99: Duration,
 }
 
+/// The VM stopped before the guest connected. `why` is what the backend
+/// reported, if anything. Typed, so the daemon can tell this failure from
+/// the others a boot can end with (#1626).
+#[derive(Debug)]
+pub struct GuestStopped(pub Option<String>);
+
+impl std::fmt::Display for GuestStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "guest stopped before connecting: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for GuestStopped {}
+
+/// Whether a boot failed because the VM stopped before the guest connected,
+/// and what the backend said about it.
+pub fn stopped_before_connecting(e: &io::Error) -> Option<Option<&str>> {
+    e.get_ref()?.downcast_ref::<GuestStopped>().map(|g| g.0.as_deref())
+}
+
 #[derive(Debug, Default)]
 pub struct BootOptions {
     /// Send the guest console to stdout.
@@ -363,9 +383,7 @@ impl Guest {
         let vm_started = t0.elapsed();
         let conn = match vm.next_event(Duration::from_secs(10)) {
             Some(Event::GuestConnected(fd)) => File::from(fd),
-            Some(Event::Stopped(why)) => {
-                return Err(io::Error::other(format!("guest stopped before connecting: {why:?}")));
-            }
+            Some(Event::Stopped(why)) => return Err(io::Error::other(GuestStopped(why))),
             None => return Err(io::Error::new(io::ErrorKind::TimedOut, "guest did not connect within 10 s")),
         };
         let mut guest = Guest {

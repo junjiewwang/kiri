@@ -710,10 +710,135 @@ pub fn vmm_env() -> Option<&'static str> {
     std::env::var("KIRI_VMM").ok().as_deref().and_then(parse_vmm_setting)
 }
 
-/// Where the daemon's active VMM backend preference comes from (`"env"`, `"config"`, or `"default"`).
+/// #1626: `auto` chose the hvf backend and the VM stopped before the guest
+/// connected. The VM then runs on vz for the rest of this daemon run, so a
+/// Mac where hvf does not boot still starts containers. In memory only: a
+/// new daemon run (a new Kiri may have fixed hvf) and a changed `vmm`
+/// setting both try again from the setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VmmFallback {
+    /// The setting the fallback was taken under: `KIRI_VMM`, else `vm.json`.
+    setting: Option<&'static str>,
+    /// What the backend reported when the VM stopped.
+    reason: String,
+}
+
+static VMM_FALLBACK: Mutex<Option<VmmFallback>> = Mutex::new(None);
+
+/// A started VM with what it was started with, for the code that follows
+/// the start.
+struct StartedVm {
+    guest: crate::guest::Guest,
+    ceiling: u64,
+    cpus: usize,
+    balloon: bool,
+    shared_nat: bool,
+    userspace_nat: bool,
+    /// When the attempt that started it began.
+    t0: std::time::Instant,
+}
+
+/// The `vmm` setting as the daemon takes it: `KIRI_VMM`, else `vm.json`.
+pub fn vmm_setting() -> Option<&'static str> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    vmm_env().or_else(vm_vmm_config)
+}
+
+/// The setting leaves the choice to Kiri.
+fn vmm_is_auto(setting: Option<&str>) -> bool {
+    matches!(setting, None | Some("auto"))
+}
+
+/// The setting as a fallback is kept under: no setting and `"auto"` are
+/// the same choice, and are both kept as none.
+fn vmm_setting_key(setting: Option<&'static str>) -> Option<&'static str> {
+    if vmm_is_auto(setting) { None } else { setting }
+}
+
+/// The fallback in effect under `setting`. One recorded under another
+/// setting has ended, and is dropped.
+fn vmm_fallback_for(setting: Option<&'static str>) -> Option<VmmFallback> {
+    let mut fallback = VMM_FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+    let setting = vmm_setting_key(setting);
+    if fallback.as_ref().is_some_and(|f| f.setting != setting) {
+        *fallback = None;
+    }
+    if !vmm_is_auto(setting) {
+        return None;
+    }
+    fallback.clone()
+}
+
+/// Why the VM runs on vz although the setting lets Kiri choose, if it does.
+pub fn vmm_fallback_reason() -> Option<String> {
+    vmm_fallback_for(vmm_setting()).map(|f| f.reason)
+}
+
+/// The backend a boot uses for `setting`: vz while the fallback is in
+/// effect under it, else what the setting says.
+fn vmm_for_boot(setting: Option<&'static str>) -> Option<&'static str> {
+    if vmm_fallback_for(setting).is_some() { Some("vz") } else { setting }
+}
+
+/// Whether a boot that ended with `error` should be tried again on vz: the
+/// setting left the choice to Kiri, Kiri chose hvf (`on_hvf`), and the VM
+/// stopped before the guest connected. Records the fallback then, and says
+/// whether it is new, for the log line.
+fn note_vmm_boot_failure(setting: Option<&'static str>, on_hvf: bool, error: &io::Error) -> bool {
+    if !on_hvf || !vmm_is_auto(setting) {
+        return false;
+    }
+    let Some(why) = crate::guest::stopped_before_connecting(error) else {
+        return false;
+    };
+    let reason = why.unwrap_or("the VM stopped").to_owned();
+    let mut fallback = VMM_FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+    let new = fallback.as_ref().is_none_or(|f| f.reason != reason);
+    let setting = vmm_setting_key(setting);
+    *fallback = Some(VmmFallback { setting, reason });
+    new
+}
+
+/// Starts the VM for a request with `start`, on the backend the `setting`
+/// gives (see `vmm_for_boot`). When the setting leaves the backend to Kiri,
+/// Kiri chose hvf, and the VM stopped before the guest connected, `start`
+/// runs once more on vz, and the VM runs on vz from then on in this daemon
+/// run (#1626): some Apple Silicon Macs reset the guest at once under hvf.
+/// A setting that names hvf is kept as it is. `start` tells whether its
+/// attempt ran on hvf.
+fn boot_with_vmm_fallback<T>(setting: Option<&'static str>, mut start: impl FnMut(Option<&'static str>) -> (io::Result<T>, bool)) -> io::Result<T> {
+    let mut on_vmm = vmm_for_boot(setting);
+    loop {
+        let (booted, on_hvf) = start(on_vmm);
+        let Err(e) = &booted else { return booted };
+        if note_vmm_boot_failure(setting, on_hvf, e) {
+            crate::diag::warn!(
+                "the VM did not boot on hvf, which the vmm setting leaves to Kiri; it is started on vz instead, until Kiri restarts or the setting changes",
+                error = e
+            );
+            on_vmm = Some("vz");
+            continue;
+        }
+        if on_hvf {
+            crate::diag::error!("VM did not boot", error = e, hint = "kiri vm set --vmm vz starts it on Virtualization.framework instead");
+        } else {
+            crate::diag::error!("VM did not boot", error = e);
+        }
+        return booted;
+    }
+}
+
+/// Where the daemon's active VMM backend preference comes from (`"env"`,
+/// `"config"`, `"default"`, or `"fallback"` when `auto`'s hvf did not boot,
+/// #1626).
 pub fn vmm_backend_source() -> &'static str {
     if !cfg!(target_os = "macos") {
         return "default";
+    }
+    if vmm_fallback_reason().is_some() {
+        return "fallback";
     }
     if vmm_env().is_some() {
         "env"
@@ -3758,6 +3883,86 @@ impl Engine {
     }
 
     /// The running VM, booting it first if it is asleep (about 0.1 s).
+    /// Starts the VM once, on `on_vmm` (`None` leaves it to the setting),
+    /// with the NAT modes, balloon and port rules that go with that backend.
+    /// `Err` leaves the port rules as they were before the attempt.
+    fn start_vm(&self, on_vmm: Option<&'static str>) -> io::Result<StartedVm> {
+        let want_nested = vm_vmm_and_nested_snapshot().1;
+        let active_nested = if want_nested && !kiri_vmm::nested_virtualization_supported_for(on_vmm) {
+            crate::diag::warn!(
+                "nested virtualization requested but not supported on this Mac; booting without /dev/kvm",
+                reason = kiri_vmm::nested_virtualization_unsupported_reason_for(on_vmm)
+            );
+            false
+        } else {
+            want_nested
+        };
+        kiri_vmm::set_vmm_state(on_vmm, active_nested);
+        let active_hvf = kiri_vmm::hvf_active();
+        let (ceiling, cpus, disk_cfg, shared_nat_cfg, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
+        // Kiri's userspace NAT (and the native HVF backend) replaces shared NAT (InternetSharing).
+        let (shared_nat, userspace_nat) = effective_nat_modes(shared_nat_cfg, userspace_nat(), active_hvf);
+        let memory_min = memory_min_bytes(ceiling);
+        self.ceiling.store(ceiling, std::sync::atomic::Ordering::Relaxed);
+        self.cpus.store(cpus, std::sync::atomic::Ordering::Relaxed);
+        self.swap_mib.store(swap, std::sync::atomic::Ordering::Relaxed);
+        self.shared_nat.store(shared_nat, std::sync::atomic::Ordering::Relaxed);
+        self.running_hvf.store(active_hvf, std::sync::atomic::Ordering::Relaxed);
+        self.nested_virtualization.store(active_nested, std::sync::atomic::Ordering::Relaxed);
+        self.balloon_enabled.store(balloon, std::sync::atomic::Ordering::Relaxed);
+        self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
+        super::ports::set_shared_nat_active(Some(shared_nat));
+        super::ports::set_userspace_nat_active(Some(userspace_nat));
+        {
+            let nets = self.lock_networks();
+            super::ports::set_internal_subnets(nets.internal_subnets());
+            #[cfg(target_os = "linux")]
+            {
+                super::ports::set_internal_subnets6(nets.internal_subnets6());
+                super::ports::set_internal_bridges(nets.internal_bridges());
+            }
+        }
+        let t0 = std::time::Instant::now();
+        #[cfg(test)]
+        self.boot_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let booted = crate::guest::Guest::boot(&crate::guest::BootOptions {
+            data_disk: true,
+            console_log: crate::diag::console::path().ok(),
+            memory_mib: Some(ceiling >> 20),
+            cpus: Some(cpus),
+            disk_gb: disk_cfg,
+            shared_nat: Some(shared_nat),
+            userspace_nat: Some(userspace_nat),
+            swap_mib: Some(swap),
+            nested_virtualization: Some(active_nested),
+            vmm: on_vmm,
+            ..Default::default()
+        })
+        .map_err(|e| self.map_guest_rofs_io(e, false));
+        if let Err(e) = &booted {
+            super::ports::set_shared_nat_active(None);
+            super::ports::set_userspace_nat_active(None);
+            if let Some(ro) = self.storage_readonly() {
+                return Err(io::Error::new(e.kind(), ro));
+            }
+        }
+        let guest = booted?;
+        Ok(StartedVm { guest, ceiling, cpus, balloon, shared_nat, userspace_nat, t0 })
+    }
+
+    /// Starts the VM for a request. When the setting leaves the backend to
+    /// Kiri, Kiri chose hvf, and the VM stopped before the guest connected,
+    /// the VM is started once more, on vz, and runs on vz from then on in
+    /// this daemon run (#1626): some Apple Silicon Macs reset the guest at
+    /// once under hvf. A setting that names hvf is kept as it is.
+    fn boot_guest(&self) -> io::Result<StartedVm> {
+        boot_with_vmm_fallback(vmm_setting(), |on_vmm| {
+            let booted = self.start_vm(on_vmm);
+            let on_hvf = self.running_hvf.load(std::sync::atomic::Ordering::Relaxed);
+            (booted, on_hvf)
+        })
+    }
+
     pub fn vm(&self) -> io::Result<Arc<VmLink>> {
         self.vm_inner(false)
     }
@@ -3797,69 +4002,7 @@ impl Engine {
         if recovery && !self.lock().containers.values().any(recover_after_vm_loss) {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "VM recovery was canceled"));
         }
-        let (vmm_cfg, want_nested) = vm_vmm_and_nested_snapshot();
-        let active_nested = if want_nested && !kiri_vmm::nested_virtualization_supported_for(vmm_cfg) {
-            crate::diag::warn!(
-                "nested virtualization requested but not supported on this Mac; booting without /dev/kvm",
-                reason = kiri_vmm::nested_virtualization_unsupported_reason_for(vmm_cfg)
-            );
-            false
-        } else {
-            want_nested
-        };
-        kiri_vmm::set_vmm_state(vmm_cfg, active_nested);
-        let active_hvf = kiri_vmm::hvf_active();
-        let (ceiling, cpus, disk_cfg, shared_nat_cfg, balloon, swap) = (memory_ceiling(), vm_cpus(), vm_disk_gb_config(), shared_nat(), balloon_enabled(), vm_swap_mib());
-        // Kiri's userspace NAT (and the native HVF backend) replaces shared NAT (InternetSharing).
-        let (shared_nat, userspace_nat) = effective_nat_modes(shared_nat_cfg, userspace_nat(), active_hvf);
-        let memory_min = memory_min_bytes(ceiling);
-        self.ceiling.store(ceiling, std::sync::atomic::Ordering::Relaxed);
-        self.cpus.store(cpus, std::sync::atomic::Ordering::Relaxed);
-        self.swap_mib.store(swap, std::sync::atomic::Ordering::Relaxed);
-        self.shared_nat.store(shared_nat, std::sync::atomic::Ordering::Relaxed);
-        self.running_hvf.store(active_hvf, std::sync::atomic::Ordering::Relaxed);
-        self.nested_virtualization.store(active_nested, std::sync::atomic::Ordering::Relaxed);
-        self.balloon_enabled.store(balloon, std::sync::atomic::Ordering::Relaxed);
-        self.memory_min.store(memory_min, std::sync::atomic::Ordering::Relaxed);
-        super::ports::set_shared_nat_active(Some(shared_nat));
-        super::ports::set_userspace_nat_active(Some(userspace_nat));
-        {
-            let nets = self.lock_networks();
-            super::ports::set_internal_subnets(nets.internal_subnets());
-            #[cfg(target_os = "linux")]
-            {
-                super::ports::set_internal_subnets6(nets.internal_subnets6());
-                super::ports::set_internal_bridges(nets.internal_bridges());
-            }
-        }
-        let t0 = std::time::Instant::now();
-        #[cfg(test)]
-        self.boot_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let guest = crate::guest::Guest::boot(&crate::guest::BootOptions {
-            data_disk: true,
-            console_log: crate::diag::console::path().ok(),
-            memory_mib: Some(ceiling >> 20),
-            cpus: Some(cpus),
-            disk_gb: disk_cfg,
-            shared_nat: Some(shared_nat),
-            userspace_nat: Some(userspace_nat),
-            swap_mib: Some(swap),
-            nested_virtualization: Some(active_nested),
-            vmm: Some(vmm_cfg.unwrap_or("auto")),
-            ..Default::default()
-        })
-        .map_err(|e| {
-            let e = self.map_guest_rofs_io(e, false);
-            match self.storage_readonly() {
-                Some(ro) => io::Error::new(e.kind(), ro),
-                None => e,
-            }
-        })
-        .inspect_err(|e| {
-            super::ports::set_shared_nat_active(None);
-            super::ports::set_userspace_nat_active(None);
-            crate::diag::error!("VM did not boot", error = e);
-        })?;
+        let StartedVm { guest, ceiling, cpus, balloon, shared_nat, userspace_nat, t0 } = self.boot_guest()?;
         self.guest_storage_ro.store(false, std::sync::atomic::Ordering::Release);
         self.disk_gb.store(crate::guest::disk::current_gb(), std::sync::atomic::Ordering::Relaxed);
         let (vm, conn, hello) = guest.into_parts();
@@ -6270,6 +6413,9 @@ impl Engine {
         };
         if self.is_awake() {
             if self.running_hvf.load(std::sync::atomic::Ordering::Relaxed) { "hvf" } else { "vz" }
+        } else if vmm_fallback_reason().is_some() {
+            // The next boot is on vz whatever the setting resolves to (#1626).
+            "vz"
         } else {
             sync_vmm_config();
             kiri_vmm::vmm_backend()
@@ -19125,5 +19271,103 @@ mod random_tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod vmm_fallback_tests {
+    use super::*;
+
+    /// The fallback is one for the whole process, so these tests run one at a time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    fn fresh() -> std::sync::MutexGuard<'static, ()> {
+        let held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        *VMM_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        held
+    }
+
+    fn stopped(why: &str) -> io::Error {
+        io::Error::other(crate::guest::GuestStopped(Some(why.to_owned())))
+    }
+
+    fn starts<'a>(on: &'a [Option<&'static str>], outcome: impl Fn(Option<&'static str>) -> io::Result<()> + 'a) -> impl FnMut(Option<&'static str>) -> (io::Result<()>, bool) + 'a {
+        let mut seen = on.iter();
+        let outcome = outcome;
+        move |on_vmm| {
+            assert_eq!(seen.next(), Some(&on_vmm), "the attempt's backend");
+            let on_hvf = matches!(on_vmm, None | Some("hvf"));
+            (outcome(on_vmm), on_hvf)
+        }
+    }
+
+    /// #1626: `auto` picks hvf, the guest resets at once, and the VM is
+    /// started again on vz, which it keeps to for this daemon run.
+    #[test]
+    fn a_vm_that_stopped_on_auto_hvf_is_started_again_on_vz() {
+        let _held = fresh();
+        let outcome = |on: Option<&'static str>| if on == Some("vz") { Ok(()) } else { Err(stopped("guest requested system reset")) };
+        assert!(boot_with_vmm_fallback(None, starts(&[None, Some("vz")], outcome)).is_ok());
+        assert_eq!(vmm_for_boot(None), Some("vz"));
+        assert_eq!(vmm_for_boot(Some("auto")), Some("vz"), "no setting and auto are one choice");
+        assert_eq!(vmm_fallback_reason().as_deref(), Some("guest requested system reset"));
+        // The next boot goes straight to vz.
+        assert!(boot_with_vmm_fallback(None, starts(&[Some("vz")], |_| Ok(()))).is_ok());
+    }
+
+    /// The setting names hvf: it is kept, and the failure says how to change it.
+    #[test]
+    fn a_setting_that_names_hvf_is_kept_when_the_vm_does_not_boot() {
+        let _held = fresh();
+        let outcome = |_: Option<&'static str>| Err(stopped("guest requested system reset"));
+        assert!(boot_with_vmm_fallback(Some("hvf"), starts(&[Some("hvf")], outcome)).is_err());
+        assert_eq!(vmm_for_boot(Some("hvf")), Some("hvf"));
+        assert!(vmm_fallback_reason().is_none());
+        // And the same Mac keeps the fallback out of a setting that names vz.
+        assert!(boot_with_vmm_fallback(Some("vz"), starts(&[Some("vz")], outcome)).is_err());
+        assert!(vmm_fallback_reason().is_none());
+    }
+
+    /// A boot that fails for a reason of its own is not the backend's doing.
+    #[test]
+    fn a_boot_that_failed_for_another_reason_is_not_tried_again() {
+        let _held = fresh();
+        let outcome = |_: Option<&'static str>| Err(io::Error::other("could not unpack the data disk template"));
+        assert!(boot_with_vmm_fallback(None, starts(&[None], outcome)).is_err());
+        assert!(vmm_fallback_reason().is_none());
+        // Nor one where the VM ran and the guest just did not connect in time.
+        let outcome = |_: Option<&'static str>| Err(io::Error::new(io::ErrorKind::TimedOut, "guest did not connect within 10 s"));
+        assert!(boot_with_vmm_fallback(None, starts(&[None], outcome)).is_err());
+        assert!(vmm_fallback_reason().is_none());
+    }
+
+    /// Changing the setting ends the fallback: the next boot follows it.
+    #[test]
+    fn a_changed_setting_ends_the_fallback() {
+        let _held = fresh();
+        let outcome = |on: Option<&'static str>| if on == Some("vz") { Ok(()) } else { Err(stopped("guest requested system reset")) };
+        assert!(boot_with_vmm_fallback(None, starts(&[None, Some("vz")], outcome)).is_ok());
+        assert!(vmm_fallback_reason().is_some());
+        assert_eq!(vmm_for_boot(Some("hvf")), Some("hvf"));
+        assert!(vmm_fallback_reason().is_none(), "it was dropped with the setting it was taken under");
+        assert_eq!(vmm_for_boot(None), None);
+        assert_eq!(vmm_backend_source(), "default");
+    }
+
+    /// vz not booting either is reported as before, after the one retry.
+    #[test]
+    fn a_vm_that_stops_on_vz_too_is_reported() {
+        let _held = fresh();
+        let outcome = |_: Option<&'static str>| Err(stopped("guest requested system reset"));
+        assert!(boot_with_vmm_fallback(None, starts(&[None, Some("vz")], outcome)).is_err());
+    }
+
+    #[test]
+    fn a_stopped_vm_is_told_from_other_boot_failures() {
+        let e = stopped("guest requested system reset");
+        assert_eq!(crate::guest::stopped_before_connecting(&e), Some(Some("guest requested system reset")));
+        assert_eq!(e.to_string(), "guest stopped before connecting: Some(\"guest requested system reset\")");
+        let other = io::Error::other("could not unpack the data disk template");
+        assert_eq!(crate::guest::stopped_before_connecting(&other), None);
     }
 }
