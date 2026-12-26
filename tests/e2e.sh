@@ -157,14 +157,36 @@ NO_TTY='' NO_BUILDX='' NO_FINDER='' NO_AMD64='' NO_HOMES_DIR='' NO_HOSTNET_PORTS
 # #1405: Settings → Resources → Host network ports says which ports of
 # --network host containers reach the Mac's localhost (KIRI_HOST_NETWORK_PORTS
 # sets it for the daemon too). The checks below use 19021 and 19022 of their
-# own, and skip (or say why, under KIRI_TEST_STRICT=1) on an engine that
-# forwards neither.
+# own. They save the setting, enable those two ports through POST /kiri/resources
+# for their own block, and restore it afterwards; an env override that locks
+# the ports out is the only reason to skip (or say why, under KIRI_TEST_STRICT=1).
 # shellcheck disable=SC2034 # read through `missing`
 NO_HOSTNET_PORTS="the engine forwards neither port 19021 nor 19022 of --network host containers (Settings → Resources → Host network ports, or KIRI_HOST_NETWORK_PORTS)"
-HP_SET=$(curl -s -m 5 --unix-socket "$SOCK" http://d/kiri/resources 2>/dev/null | tr -d ' ' | grep -o '"host_network_ports":"[^"]*"' | cut -d'"' -f4)
-case ",$HP_SET," in
-  *,all,*|*,19021,19022,*) NO_HOSTNET_PORTS='' ;;
-esac
+HP_RES="curl -s -m 5 --unix-socket $(printf %q "$SOCK")"
+HP_JSON=$($HP_RES http://d/kiri/resources 2>/dev/null)
+HP_SET=$(printf %s "$HP_JSON" | tr -d ' ' | grep -o '"host_network_ports":"[^"]*"' | cut -d'"' -f4)
+HP_ENV=$(printf %s "$HP_JSON" | grep -o '"host_network_ports_env":true')
+HP_SAVED=$HP_SET
+HP_CHANGED=0
+HP_TRAP=$(trap -p EXIT)
+# Whether a comma-separated allowlist names a port (in any position).
+hp_allows() { case ",$1," in *",$2,"*) return 0 ;; *) return 1 ;; esac; }
+# POST /kiri/resources needs the current cpus and memory_mib alongside the
+# field it changes. Leave the other saved settings alone.
+hp_set() {
+  local r cpus mem
+  r=$($HP_RES http://d/kiri/resources)
+  cpus=$(printf %s "$r" | grep -o '"cpus":[0-9]*' | cut -d: -f2)
+  mem=$(printf %s "$r" | grep -o '"memory_mib":[0-9]*' | cut -d: -f2)
+  [ -n "$cpus" ] && [ -n "$mem" ] || return 1
+  $HP_RES -o /dev/null -f -X POST -H 'Content-Type: application/json' \
+    -d "{\"cpus\":$cpus,\"memory_mib\":$mem,\"host_network_ports\":\"$1\"}" http://d/kiri/resources
+}
+if [ "$HP_SET" = all ] || { hp_allows "$HP_SET" 19021 && hp_allows "$HP_SET" 19022; }; then
+  NO_HOSTNET_PORTS=''
+elif [ -n "$HP_ENV" ]; then
+  NO_HOSTNET_PORTS="KIRI_HOST_NETWORK_PORTS in the daemon's environment locks out the test ports 19021 and 19022"
+fi
 # A terminal: macOS's BSD script (util-linux's takes other arguments), else
 # a small pty helper in Python.
 if [ "$(uname -s)" = Darwin ] && command -v script >/dev/null; then PTY="script -q /dev/null"
@@ -1361,6 +1383,20 @@ kill "$HTTP_PID" "$UDP_PID" ${HTTP_LO_PID:+"$HTTP_LO_PID"}; rm -rf "$HTTP_DIR"
 section "host-network ports (#1405)"
 only mac
 needs hostnet-ports
+# Turn the two ports on for this block unless the engine already forwards
+# them; restore the saved value even if a check aborts the run.
+hp_restore() {
+  hp_set "$HP_SAVED" >/dev/null 2>&1 || true
+  # Keep an EXIT trap that was here before this block (the CLI's temp dir).
+  if [ -n "$HP_TRAP" ]; then
+    local cmd=${HP_TRAP#*\'}; cmd=${cmd%\'*}
+    eval "$cmd" >/dev/null 2>&1 || true
+  fi
+}
+if [ "$SYS" = mac ] && [ -z "$HP_ENV" ] && [ -n "$NO_HOSTNET_PORTS" ] && hp_set "19021,19022"; then
+  HP_SET="19021,19022"; HP_CHANGED=1; NO_HOSTNET_PORTS=''
+  trap hp_restore EXIT
+fi
 HP_AUTO=19021 HP_LATE=19022 HP_FREE=19021 HP_BUSY=19022 HP_EXPLICIT=19023 HP_OTHER=19024
 $D rm -f hnports-auto hnports-late hnports-explicit hnports-busy >/dev/null 2>&1
 $D run -d --name hnports-auto --network host busybox:1.36 \
@@ -1408,10 +1444,13 @@ t hostnet-ports-busy-retried "HOSTNET-PORTS-BUSY" curl -s -m 5 "http://127.0.0.1
 $D rm -f hnports-busy >/dev/null; rm -rf "$HP_DIR"
 # The setting itself: reported with the engine's resources, and checked.
 section "host-network port setting (#1405)"
-HP_RES="curl -s -m 5 --unix-socket $(printf %q "$SOCK")"
 t hostnet-setting-reported "ok" bash -c "$HP_RES http://d/kiri/resources | grep -qE '\"host_network_ports\":\"(off|all|[0-9]+(,[0-9]+)*)\"' && echo ok || echo missing"
 t hostnet-setting-checked "400" bash -c "r=\$($HP_RES http://d/kiri/resources); $HP_RES -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d \"{\\\"cpus\\\":\$(printf %s \"\$r\" | grep -o '\"cpus\":[0-9]*' | cut -d: -f2),\\\"memory_mib\\\":\$(printf %s \"\$r\" | grep -o '\"memory_mib\":[0-9]*' | cut -d: -f2),\\\"host_network_ports\\\":\\\"nonsense\\\"}\" http://d/kiri/resources"
 
+if [ "$HP_CHANGED" = 1 ]; then
+  hp_restore
+  eval "${HP_TRAP:-trap - EXIT}"
+fi
 section "container domains"
 if [ -z "$FEATURE" ]; then
   $D run -d --name dom nginx:alpine >/dev/null; ready http://dom.kiri.localhost

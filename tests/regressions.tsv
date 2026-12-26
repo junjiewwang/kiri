@@ -1152,3 +1152,8 @@ hostnet-ports-busy-retried	#1405	A port the Mac had in use was never forwarded o
 hostnet-setting-reported	#1405	The host-network port setting was an environment variable only, absent from the engine's settings model
 hostnet-setting-checked	#1405	Saving an invalid host-network port setting was accepted instead of refused
 tests/ui/resources-host-ports.js	#1405	Settings → Resources had no switch for the ports of --network host containers, which only KIRI_HOST_NETWORK_PORTS could set
+crates/kiri/src/daemon/engine.rs::automatic_forwards_do_not_evict_the_domain_router	#1405	Automatic forwarding stepped the container-domain router aside on port 80, breaking every other container's *.kiri.local name
+crates/kiri/src/daemon/engine.rs::automatic_bind_from_an_earlier_setting_is_discarded	#1405	A bind begun before the host-network port setting changed was installed over a narrowed allowlist, and dropped while holding the forwards lock
+crates/kiri/src/daemon/engine.rs::container_exit_releases_automatic_forwards_at_once	#1405	Stopping or removing a --network host container left its automatic forwards bound until the next one-second poll
+crates/kiri-init/src/linux/net.rs::a_host_listen_query_caps_its_fd_walk	#1405	Every HostListenQuery walked all pids and file descriptors of --network host containers on the guest's single-threaded PID 1
+crates/kiri/src/daemon/api.rs::concurrent_resources_saves_all_succeed	#1405	Two simultaneous Settings saves shared one vm.json.tmp, so one rename left the other with ENOENT and a 500

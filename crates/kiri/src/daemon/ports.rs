@@ -1698,7 +1698,7 @@ fn publish_linux_host<T, U>(
 /// one accept thread per listener. `default_ip` is the address a binding
 /// with none of its own listens on (the network's `host_binding_ipv4`).
 pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4], default_ip: Option<IpAddr>) -> io::Result<Forwards> {
-    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), &|_port, _proto, _ip| None)
+    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), &|_port, _proto, _ip| None, super::domains::step_aside)
 }
 
 /// `start`, with the engine's answer to which of its containers holds a port
@@ -1711,9 +1711,13 @@ pub fn start_with_holder(
     bindings: &[Binding],
     target_ip: [u8; 4],
     default_ip: Option<IpAddr>,
+    router_step_aside: bool,
     resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
 ) -> io::Result<Forwards> {
-    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), resolve_holder)
+    // An automatic host-network forward never evicts Kiri's domain router:
+    // only an explicit `-p` may ask it to step aside (#1405).
+    let step_aside: fn(u16) -> bool = if router_step_aside { super::domains::step_aside } else { |_| false };
+    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), resolve_holder, step_aside)
 }
 
 // Test entry: the endpoint check's inputs and the holder resolver stay explicit.
@@ -1727,6 +1731,7 @@ fn start_checked(
     target_internal: bool,
     internal_subnets: &[([u8; 4], u8)],
     resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
+    step_aside: fn(u16) -> bool,
 ) -> io::Result<Forwards> {
     check_open_endpoint(target_ip, target_internal, internal_subnets)?;
     let in_wsl = super::binds::wsl().is_some();
@@ -1758,7 +1763,7 @@ fn start_checked(
                 format_bind_error(e, &shown, &ip, b.host_port, by.as_deref(), cfg!(target_os = "macos"), shared_nat_active())
             };
             let is_udp = b.proto == "udp";
-            let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback_checked(addr, port, is_udp, super::domains::step_aside) {
+            let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback_checked(addr, port, is_udp, step_aside) {
                 Ok((s, true)) => (Ok(s), wildcard_of(addr).ip().to_string(), true),
                 Ok((s, false)) => (Ok(s), ip.clone(), false),
                 Err((e, true)) => (Err(e), wildcard_of(addr).ip().to_string(), true),
@@ -1777,7 +1782,7 @@ fn start_checked(
                     if let Some(fallback_ip) = wsl_eth0 {
                         let fallback_addr = SocketAddr::new(IpAddr::V4(fallback_ip), port);
                         (
-                            bind_with_macos_low_loopback_checked(fallback_addr, port, is_udp, super::domains::step_aside)
+                            bind_with_macos_low_loopback_checked(fallback_addr, port, is_udp, step_aside)
                                 .map(|(s, _)| s)
                                 .map_err(|(e, _)| e),
                             fallback_ip.to_string(),

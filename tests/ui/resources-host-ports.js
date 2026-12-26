@@ -2,7 +2,8 @@
 // the engine reports the setting and is not read-only; switching it on sends
 // "all" (or the list it had), switching it off sends "off" and nothing is
 // sent while it matches what is saved; an environment variable locks it; a
-// read-only engine (not macOS) has no row.
+// read-only engine (not macOS) keeps the row disabled, as nested virtualization
+// does; a saved allowlist is shown and comes back after Off -> Save -> On.
 const R = [];
 const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.push("FAIL " + name + ": " + e.message); } };
 const eq = (a, b, what) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${what}: got ${JSON.stringify(a)}, want ${JSON.stringify(b)}`); };
@@ -54,7 +55,11 @@ t("A saved list comes back when switched off and on again", () => {
   res({ host_network_ports: "off" });
   const [onAgain] = toggle();
   onAgain.click();
-  eq(saved().host_network_ports, "all", "On again with nothing saved lists every port");
+  eq(saved().host_network_ports, "8080,9000", "On again brings back the saved list");
+
+  res({ host_network_ports: "8080,9000" });
+  const text = document.querySelector('[data-reshostports="1"]').closest(".pref").textContent;
+  if (!text.includes("8080,9000")) throw new Error("active port list not shown: " + text);
 });
 
 t("An environment variable locks the toggle and names itself", () => {
@@ -64,13 +69,23 @@ t("An environment variable locks the toggle and names itself", () => {
   if (!on.closest(".pref").textContent.includes("KIRI_HOST_NETWORK_PORTS")) throw new Error("missing env var mention");
 });
 
-t("A read-only engine has no row, and Save leaves the setting out", () => {
+t("A read-only engine keeps the row disabled, and Save leaves the setting out", () => {
   res({ host_network_ports: "off", host_network_ports_readonly: true });
-  if (document.querySelector("[data-reshostports]")) throw new Error("row shown on a read-only engine");
+  const [on, off] = toggle();
+  eq([on.disabled, off.disabled], [true, true], "both disabled on a read-only engine");
   const cpus = document.getElementById("res-cpus");
   cpus.value = "6";
   cpus.dispatchEvent(new Event("input", { bubbles: true }));
   eq(saved(), { cpus: 6, memory_mib: 8192 }, "read-only Save omits host_network_ports");
+});
+
+t("Saving only the host network ports does not ask for a VM restart", () => {
+  res({ host_network_ports: "off", awake: false });
+  ui.vm = "running";
+  const [on] = toggle();
+  on.click();
+  saved();
+  if (document.getElementById("res-restart")) throw new Error("restart offered for a setting that applies at once");
 });
 
 report(R);

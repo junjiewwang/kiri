@@ -966,12 +966,11 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                         .filter(|(_, p)| p.run.container.is_none() && p.exited.is_none() && p.run.netns == 0 && !p.run.joins_netns)
                         .filter_map(|(pid, p)| p.run.cgroup().map(|c| (*pid, p.run.id.clone(), c.to_path_buf())))
                         .collect();
-                    let lines = match shared.first() {
-                        Some((pid, ..)) => {
-                            let containers: Vec<_> = shared.iter().map(|(_, id, cgroup)| (id.clone(), cgroup.clone())).collect();
-                            net::host_listeners(*pid, &containers)
-                        }
-                        None => Vec::new(),
+                    let lines = if shared.is_empty() {
+                        Vec::new()
+                    } else {
+                        let containers: Vec<_> = shared.iter().map(|(_, id, cgroup)| (id.clone(), cgroup.clone())).collect();
+                        net::host_listeners(&containers)
                     };
                     kiri_proto::encode_host_listening(&mut out, &lines);
                 }
