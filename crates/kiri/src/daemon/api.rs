@@ -422,7 +422,9 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
             if saved.is_ok() {
                 engine.sync_vmm_if_asleep();
                 // A changed `host_network_ports` (#1405) applies to running
-                // containers now, not at the next round.
+                // containers now, not at the next round. A bind from the
+                // previous round must not be installed after the change.
+                engine.note_host_network_ports_changed();
                 engine.reconcile_host_network_ports();
             }
             return reply(w, saved.map(|()| resources(engine)), 200);
@@ -2165,6 +2167,7 @@ fn set_ports(req: &Request, engine: &Engine, id: &str) -> Result<Value, Error> {
     // Kiri's own: bring the ports of `--network host` containers in line with
     // what they listen on now (#1405), rather than wait for the next round.
     if body["auto"].as_bool() == Some(true) {
+        engine.resolve(id)?;
         engine.reconcile_host_network_ports();
         return Ok(Value::Null);
     }
@@ -12837,6 +12840,31 @@ mod resources_disk_tests {
         assert_eq!((v["host_network_ports"].clone(), v["host_network_ports_env"].clone(), v["host_network_ports_readonly"].clone()), (json!("8080"), Value::Null, Value::Null));
         host_network_ports_payload(&mut v, super::super::ports::HostNetworkPorts::All, true, true);
         assert_eq!((v["host_network_ports"].clone(), v["host_network_ports_env"].clone(), v["host_network_ports_readonly"].clone()), (json!("all"), json!(true), json!(true)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two Settings saves at once must not fight over one temp file.
+    #[test]
+    fn concurrent_resources_saves_all_succeed() {
+        let dir = std::env::temp_dir().join(format!("kiri-res-concurrent-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("vm.json");
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let body = json!({"cpus": 4, "memory_mib": 8192, "host_network_ports": format!("{}", 9000 + i)});
+                    save_resources(body.to_string().as_bytes(), &path, 12, 32768, None, None, None, None)
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        let last: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(last["cpus"], json!(4));
+        assert!(last["host_network_ports"].as_str().unwrap().starts_with("900"));
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp")), "no temp files left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

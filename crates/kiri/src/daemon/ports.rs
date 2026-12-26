@@ -1835,9 +1835,13 @@ pub fn start_with_holder(
     bindings: &[Binding],
     target_ip: [u8; 4],
     default_ip: Option<IpAddr>,
+    router_step_aside: bool,
     resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
 ) -> io::Result<Forwards> {
-    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), resolve_holder)
+    // An automatic host-network forward never evicts Kiri's domain router:
+    // only an explicit `-p` may ask it to step aside (#1405). Machine
+    // forwards use `start_no_preempt` for the same reason.
+    start_checked_with_preempt(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), resolve_holder, router_step_aside)
 }
 
 // Test entry: the endpoint check's inputs and the holder resolver stay explicit.
