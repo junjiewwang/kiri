@@ -7585,7 +7585,7 @@ function groupActed(project) {
 // What each service is made of (its logo, language and role) is the engine's work
 // (ui/composetech.rs); the page only draws it. Each logo goes into the page once,
 // as a <symbol>, and every tile points at it.
-const cmp = { list: null, asked: 0, opening: null, failed: null, open: null, tab: "structure", file: null, draft: null, plan: null, seq: 0, applying: null, logs: null, logNewest: false, map: { z: null, focus: null, q: "" }, key: "", conflict: null, kept: null, unapplied: null, sig: "", vars: null, varErr: "", varAsked: "", varSaving: false };
+const cmp = { list: null, asked: 0, opening: null, failed: null, open: null, tab: "structure", file: null, draft: null, plan: null, seq: 0, applying: null, logs: null, logNewest: false, map: { z: null, focus: null, q: "" }, key: "", conflict: null, kept: null, unapplied: null, sig: "", vars: null, varDraft: null, varErr: "", varAsked: "", varSaving: false };
 const LOGO_HEX = {};
 function cmpLogos(logos) {
   let host = document.getElementById("cmp-logos");
@@ -7808,7 +7808,7 @@ function renderComposePage(root = $("content"), inDrawer = false) {
   const sf = (k, label, dot, n, bad) => n || cmp.sfilter === k ? `<button class="ltab${bad && n ? " bad" : ""}" data-cmpsf="${k}" aria-pressed="${cmp.sfilter === k}">${dot ? `<i class="${dot}"></i>` : ""}${tr(label)}<span class="n">${n}</span></button>` : "";
   // The Services tab's pills, as Containers' tabs: its containers by state; a service with no container under All only.
   const cs = ui.containers.filter((c) => cmpOf(c) === p.name), nst = (k) => cs.filter((c) => ctrState(c) === k).length;
-  const tabs = CMP_TABS.map(([k, l]) => html`<button data-cmptab="${k}" aria-current="${cmp.tab === k}">${tr(l)}${k === "file" && cmpDirty() ? raw(`<span class="edot" title="${tr("Not applied")}"></span>`) : ""}</button>`).join("")
+  const tabs = CMP_TABS.map(([k, l]) => html`<button data-cmptab="${k}" aria-current="${cmp.tab === k}">${tr(l)}${(k === "file" && cmpDirty()) || (k === "vars" && cmpVarDirty(p.name)) ? raw(`<span class="edot" title="${tr("Not applied")}"></span>`) : ""}</button>`).join("")
     + (cmp.tab === "services" ? html`<span class="ltabs cmp-sf">${raw(sf("all", "All", "", cs.length + cmpUnmade(p).length))}${raw(sf("running", "Running", "moss", nst("running")))}${raw(sf("stopped", "Stopped", "", nst("stopped")))}${raw(sf("failed", "Failed", "red", nst("failed"), true))}</span>` : "");
   // The file's own tab says when its file can't be found: said there once, not here too.
   // A file read since that found it: the list's "can't find" is stale.
@@ -8063,6 +8063,11 @@ function cmpVarParse(text) {
 }
 const cmpVarText = (vars) => Object.entries(vars || {}).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
 const cmpVarValues = () => cmpVarParse($("cmp-vars-ta")?.value || "");
+// What is saved for the open project; an older compose.json has values only.
+const cmpVarSavedText = () => typeof cmp.vars?.text === "string" ? cmp.vars.text : cmpVarText(cmp.vars?.vars || {});
+// The .env editor's own draft, as the Compose file tab has `cmp.draft`: it
+// survives the list refreshes that redraw the page behind it.
+const cmpVarDirty = (name) => !!cmp.vars && cmp.vars.name === name && cmp.varDraft?.name === name && cmp.varDraft.text !== cmpVarSavedText();
 
 // Names blue, comments faint: the compose file editor's own colours.
 function cmpVarHl(text) {
@@ -8073,11 +8078,18 @@ function cmpVarHl(text) {
     return at > 0 ? `<span class="k">${esc(l.slice(0, at))}</span>${esc(l.slice(at))}` : h;
   }).join("\n") + "\n";
 }
+// One dot on either editor's tab; both use the same `Not applied` wording.
+function cmpTabDot(kind, on) {
+  const b = $("cmp-tabs")?.querySelector(`[data-cmptab="${kind}"]`); if (!b) return;
+  b.querySelector(".edot")?.remove();
+  if (on) b.insertAdjacentHTML("beforeend", html`<span class="edot" title="${tr("Not applied")}"></span>`);
+}
 function cmpVarsDraw() {
   const ta = $("cmp-vars-ta"); if (!ta) return;
   $("cmp-vars-pre").innerHTML = cmpVarHl(ta.value);
   $("cmp-vars-gut").innerHTML = ta.value.split("\n").map((_, i) => `<div>${i + 1}</div>`).join("");
   cmpVarsScroll();
+  cmpTabDot("vars", cmpVarDirty(cmp.open));
 }
 function cmpVarsScroll() {
   const ta = $("cmp-vars-ta"); if (!ta) return;
@@ -8094,17 +8106,24 @@ function cmpVarsTab(p, el) {
   const state = (n) => Object.prototype.hasOwnProperty.call(vars, n.name) ? tr("Set") : n.required ? tr("Not set") : n.default ? tr("Has a default") : tr("Not set");
   // Long lists stay folded: the editor is what the person came here to use.
   const used = names.length ? `<details class="vars-used"><summary>${tr("Variables the compose file uses")} (${names.length})</summary><ul>${names.map((n) => `<li><span class="mono" title="${esc(n.name)}">${esc(n.name)}</span><span class="state">${esc(state(n))}</span></li>`).join("")}</ul></details>` : "";
+  const hadHtml = el._html, hadFirst = el._first;
   setHTML(el, `<div class="cmp-vars">
     <div class="edhead">${svgOf("logs")}<span class="path">${tr("Environment variables")}</span><span class="state">${trn(Object.keys(vars).length, "{n} variable", "{n} variables")}</span></div>
     <div class="ed"><div class="gut" id="cmp-vars-gut"></div><div class="body"><pre id="cmp-vars-pre"></pre><textarea id="cmp-vars-ta" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="${tr("Environment variables")}"></textarea></div></div>
     ${cmp.varErr ? `<p class="warn">${esc(cmp.varErr)}</p>` : ""}
     <div class="env-foot"><span class="hint">${tr("One NAME=value per line. Lines starting with # are comments.")} ${tr("Values are kept in Kiri's state folder in plain text.")}</span><span class="spacer"></span>${btn(tr("Save"), "data-cmpvarsave")}</div>
     ${used}</div>`);
+  const fresh = el._html !== hadHtml || el._first !== hadFirst;
   const ta = $("cmp-vars-ta");
-  // An older compose.json has only values: build the text from them once.
-  ta.value = typeof cmp.vars.text === "string" ? cmp.vars.text : cmpVarText(vars);
-  ta.addEventListener("input", cmpVarsDraw);
-  ta.addEventListener("scroll", cmpVarsScroll);
+  // Only a newly built editor takes the saved text: an ordinary redraw leaves
+  // the person's unsaved .env lines where they are, as the file tab does.
+  const draft = cmp.varDraft?.name === p.name ? cmp.varDraft.text : null;
+  if (draft != null) ta.value = draft;
+  else if (fresh) ta.value = cmpVarSavedText();
+  if (fresh) {
+    ta.addEventListener("input", () => { cmp.varDraft = { name: p.name, text: ta.value }; cmpVarsDraw(); });
+    ta.addEventListener("scroll", cmpVarsScroll);
+  }
   cmpVarsDraw();
 }
 function cmpScroll() {
@@ -8132,7 +8151,7 @@ function cmpDraw() {
   const tech = (n) => cmpProject(cmp.open)?.services.find((s) => s.name === n);
   $("cmp-outline").innerHTML = html`<div class="oh">${trn(lines.size, "{n} service", "{n} services")}</div>` + [...lines].map(([n, l]) => html`<button data-cmpgo="${l}" title="${tr("Starts on line {n} · click to jump there", { n: l })}"><i class="${n === badSvc ? "bad" : acts.get(n) && acts.get(n) !== "same" ? acts.get(n) : ""}"></i>${raw(cmpTile(tech(n)?.tech, tech(n), "xs"))}<span class="on" title="${n}">${n}</span><span class="ln">${tr("line {n}", { n: l })}</span></button>`).join("");
   cmpPlanDraw();
-  const tabs = $("cmp-tabs"); if (tabs) { $("cmp-acts").innerHTML = cmpActs(); const ft = tabs.querySelector('[data-cmptab="file"]'); ft.querySelector(".edot")?.remove(); if (d) ft.insertAdjacentHTML("beforeend", html`<span class="edot" title="${tr("Not applied")}"></span>`); }
+  const tabs = $("cmp-tabs"); if (tabs) { $("cmp-acts").innerHTML = cmpActs(); cmpTabDot("file", !!d); }
   // A note above it (the file gone, changed outside) moves it down: it still ends at the window's bottom.
   cmpFileSize();
 }
@@ -8324,11 +8343,14 @@ function cmpEvent(e) {
       cmp.vars = e;
       if (cmp.varSaving) {
         cmp.varSaving = false;
+        cmp.varDraft = null;
         toast("ok", tr("Variables saved"));
         // Saved values change what `up -d` would do: ask for the plan again,
         // so its steps say what would be recreated and Apply can be pressed.
         cmpPlanSoon();
       }
+      const ta = e.name === cmp.open ? $("cmp-vars-ta") : null;
+      if (ta) { ta.value = cmpVarSavedText(); cmpVarsDraw(); }
     } else {
       cmp.varSaving = false;
     }
