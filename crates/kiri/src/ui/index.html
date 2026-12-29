@@ -8072,7 +8072,7 @@ const cmpVarKey = (name, dir = cmpProject(name)?.dir || "") => `${name}\0${dir}`
 const cmpVarClear = (name) => {
   for (const k of [...cmp.varDrafts.keys()]) if (k.startsWith(`${name}\0`)) cmp.varDrafts.delete(k);
   if (cmp.varSaving?.name === name) cmp.varSaving = null;
-  if (cmp.varAsked === name) { cmp.varAsked = ""; cmp.varAsk = 0; }
+  if (cmp.varAsked.startsWith(`${name}\0`)) { cmp.varAsked = ""; cmp.varAsk = 0; }
   if (cmp.vars?.name === name) { cmp.vars = null; cmp.varErr = ""; }
   cmp.varCleared.set(name, cmp.varSeq);
   cmp.varSeq++;
@@ -8118,10 +8118,11 @@ function cmpVarsScroll() {
 }
 function cmpVarsTab(p, el) {
   if (!cmpVarsOn()) return setHTML(el, `<div class="empty"><p>${tr("Project variables are off.")}</p><p class="muted">${tr("Turn them on to give the variables in this project's compose file a value.")}</p>${btn(tr("Turn on project variables"), "data-cmpvarenable")}</div>`);
-  if (!cmp.vars || cmp.vars.name !== p.name) {
-    if (cmp.varAsked !== p.name) {
+  const key = cmpVarKey(p.name, p.dir || "");
+  if (!cmp.vars || cmp.vars.name !== p.name || (cmp.vars._dir || "") !== (p.dir || "")) {
+    if (cmp.varAsked !== key) {
       const ask = ++cmp.varSeq;
-      cmp.varAsked = p.name; cmp.varAsk = ask;
+      cmp.varAsked = key; cmp.varAsk = ask;
       send("composevars", { name: p.name, value: { ask } });
     }
     return setHTML(el, `<p>${cmpSpin()}</p>`);
@@ -8146,7 +8147,6 @@ function cmpVarsTab(p, el) {
   const ta = $("cmp-vars-ta");
   // Only a newly built or project-switched editor takes the saved text: an
   // ordinary redraw leaves unsaved .env lines and caret position untouched.
-  const key = cmpVarKey(p.name, p.dir || "");
   const switched = fresh || ta.dataset.key !== key;
   ta.dataset.key = key;
   const draft = cmp.varDrafts.has(key) ? cmp.varDrafts.get(key) : null;
@@ -8335,14 +8335,15 @@ function cmpEvent(e) {
     cmpHWait(false); cmpLogos(e.logos); cmp.list = e; $("n-compose").textContent = cmpCount() || ""; navTags();
     // Prune unsaved variable drafts only on a real project list (not when a
     // transient engine error sends projects: []). Also invalidate any in-flight
-    // Save whose project was removed or moved to another directory.
+    // Save or Read whose project was removed or moved to another directory.
     if (!e.error) {
       const liveKeys = new Set((e.projects || []).map((x) => cmpVarKey(x.name, x.dir || "")));
       for (const k of [...cmp.varDrafts.keys()]) if (!liveKeys.has(k)) cmp.varDrafts.delete(k);
-      if (cmp.varSaving && !liveKeys.has(cmp.varSaving.key)) {
-        const gone = cmp.varSaving.name;
-        cmp.varSaving = null;
-        cmp.varCleared.set(gone, cmp.varSeq);
+      const moved = new Set();
+      if (cmp.varSaving && !liveKeys.has(cmp.varSaving.key)) { moved.add(cmp.varSaving.name); cmp.varSaving = null; }
+      if (cmp.varAsked && !liveKeys.has(cmp.varAsked)) { moved.add(cmp.varAsked.split("\0")[0]); cmp.varAsked = ""; cmp.varAsk = 0; }
+      if (moved.size) {
+        for (const name of moved) cmp.varCleared.set(name, cmp.varSeq);
         cmp.varSeq++;
       }
     }
@@ -8408,7 +8409,7 @@ function cmpEvent(e) {
     // still completes), while refusing any Save whose project moved to another dir.
     const projMatchesSave = !proj || cmpVarKey(e.name, proj.dir || "") === cmp.varSaving?.key;
     const savedMine = !!cmp.varSaving && cmp.varSaving.name === e.name && projMatchesSave && (hasAsk ? cmp.varSaving.ask === e.ask : true);
-    const readMine = e.name === cmp.open && (!hasAsk || (!!cmp.varAsk && e.ask === cmp.varAsk));
+    const readMine = e.name === cmp.open && (!hasAsk || (!!cmp.varAsk && e.ask === cmp.varAsk && (!proj || cmp.varAsked === cmpVarKey(e.name, proj.dir || ""))));
     // Every tagged reply must match either our outstanding Save or our active read.
     if (hasAsk && !savedMine && !readMine) return;
     const key = savedMine ? cmp.varSaving.key : cmpVarKey(e.name, proj?.dir || "");

@@ -307,4 +307,44 @@ t("old Save ack is rejected when project changes directory while another project
   kiri.on(saved({ vars: {}, text: "", ask: readAsk }));
   eq([ta().value, dot()], ["", false], "new directory starts clean");
 });
+
+t("moving a project while Read (with or without Save) is pending issues a fresh Read and rejects stale replies", () => {
+  // Case 1: Both Save and Read pending when directory moves.
+  type("MOVED_SAVE=1\n");
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  const oldSaveAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  cmpOpen("blog");
+  cmpOpen("shop");
+  sent.length = 0;
+  click(document.querySelector('[data-cmptab="vars"]'));
+  const oldReadAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  sent.length = 0;
+  const projFifth = { ...proj, dir: "/w/shop-fifth", files: ["/w/shop-fifth/compose.yaml"] };
+  kiri.on({ type: "composeprojects", logos: {}, projects: [projFifth, projBlog] });
+  const freshAsk1 = sent.find((m) => m.type === "composevars")?.value?.ask;
+  eq([typeof freshAsk1, cmp.varSaving], ["number", null], "fresh Read sent after move with Save+Read pending");
+  // Both old replies must be ignored.
+  kiri.on(saved({ vars: { MOVED_SAVE: "1" }, text: "MOVED_SAVE=1\n", ask: oldSaveAsk }));
+  kiri.on(saved({ vars: { STALE_READ: "1" }, text: "STALE_READ=1\n", ask: oldReadAsk }));
+  eq(cmp.vars, null, "stale Save and Read rejected after move");
+  kiri.on(saved({ vars: { FIFTH: "5" }, text: "FIFTH=5\n", ask: freshAsk1 }));
+  eq([!!ta(), ta().value], [true, "FIFTH=5\n"], "editor loaded cleanly after move");
+
+  // Case 2: Read-only (no pending Save) when directory moves.
+  cmpOpen("blog");
+  cmpOpen("shop");
+  sent.length = 0;
+  click(document.querySelector('[data-cmptab="vars"]'));
+  const readOnlyOldAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  sent.length = 0;
+  const projSixth = { ...proj, dir: "/w/shop-sixth", files: ["/w/shop-sixth/compose.yaml"] };
+  kiri.on({ type: "composeprojects", logos: {}, projects: [projSixth, projBlog] });
+  const freshAsk2 = sent.find((m) => m.type === "composevars")?.value?.ask;
+  eq(typeof freshAsk2, "number", "fresh Read sent after move with Read-only pending");
+  kiri.on(saved({ vars: { FIFTH: "5" }, text: "FIFTH=5\n", ask: readOnlyOldAsk }));
+  eq(cmp.vars, null, "stale Read-only reply rejected after move");
+  kiri.on(saved({ vars: { SIXTH: "6" }, text: "SIXTH=6\n", ask: freshAsk2 }));
+  eq([!!ta(), ta().value], [true, "SIXTH=6\n"], "new directory loaded cleanly");
+});
 report(R);
