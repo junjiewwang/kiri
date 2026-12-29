@@ -181,4 +181,93 @@ t("a stale composevars reply cannot clear a newer Save and reverting during Save
   eq([ta().value, dot(), cmp.varDrafts.get("shop\0/w/shop-other"), document.querySelector("#cmp-vars-save").disabled],
     ["A=1\nB=2\n", true, "A=1\nB=2\n", false], "revert during Save survived ack and re-enabled Save");
 });
+
+t("Save A -> open B -> return to A does not deadlock in either reply order", () => {
+  // Order 1: Save A arrives before Read A.
+  type("ROUND1=1\n");
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  const saveAsk1 = sent.find((m) => m.type === "composevars")?.value?.ask;
+  cmpOpen("blog");
+  click(document.querySelector('[data-cmptab="vars"]'));
+  cmpOpen("shop");
+  sent.length = 0;
+  click(document.querySelector('[data-cmptab="vars"]'));
+  const readAsk1 = sent.find((m) => m.type === "composevars")?.value?.ask;
+  kiri.on(saved({ vars: { ROUND1: "1" }, text: "ROUND1=1\n", ask: saveAsk1 }));
+  eq([!!ta(), ta().value, cmp.varSaving, document.querySelector("#cmp-vars-save").disabled], [true, "ROUND1=1\n", null, false], "Save-first loaded editor");
+  kiri.on(saved({ vars: { ROUND1: "1" }, text: "ROUND1=1\n", ask: readAsk1 }));
+  eq([ta().value, dot()], ["ROUND1=1\n", false], "Read after Save stayed clean");
+
+  // Order 2: Read A arrives before Save A.
+  type("ROUND2=2\n");
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  const saveAsk2 = sent.find((m) => m.type === "composevars")?.value?.ask;
+  cmpOpen("blog");
+  click(document.querySelector('[data-cmptab="vars"]'));
+  cmpOpen("shop");
+  sent.length = 0;
+  click(document.querySelector('[data-cmptab="vars"]'));
+  const readAsk2 = sent.find((m) => m.type === "composevars")?.value?.ask;
+  kiri.on(saved({ vars: { ROUND1: "1" }, text: "ROUND1=1\n", ask: readAsk2 }));
+  eq([!!ta(), ta().value, cmp.varSaving?.ask, document.querySelector("#cmp-vars-save").disabled], [true, "ROUND2=2\n", saveAsk2, true], "Read-first loaded editor with draft");
+  kiri.on(saved({ vars: { ROUND2: "2" }, text: "ROUND2=2\n", ask: saveAsk2 }));
+  eq([ta().value, dot(), cmp.varSaving, document.querySelector("#cmp-vars-save").disabled], ["ROUND2=2\n", false, null, false], "Save-second cleared saving and re-enabled Save");
+});
+
+t("Save ack arriving during a failed composeprojects refresh still completes and re-enables Save", () => {
+  type("DURING_ERR=1\n");
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  const saveAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  kiri.on({ type: "composeprojects", error: "engine stopped", logos: {}, projects: [] });
+  kiri.on(saved({ vars: { DURING_ERR: "1" }, text: "DURING_ERR=1\n", ask: saveAsk }));
+  const projNew = { ...proj, dir: "/w/shop-other", files: ["/w/shop-other/compose.yaml"] };
+  kiri.on({ type: "composeprojects", logos: {}, projects: [projNew, projBlog] });
+  cmpOpen("shop");
+  click(document.querySelector('[data-cmptab="vars"]'));
+  eq([cmp.varSaving, ta().value, dot(), document.querySelector("#cmp-vars-save").disabled], [null, "DURING_ERR=1\n", false, false], "Save completed across failed refresh");
+});
+
+t("delayed reply from a forgotten project arriving before the reopened project reads variables is rejected", () => {
+  type("OLD_SECRET=99\n");
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  const oldSaveAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  cmpVarClear("shop");
+  const projThird = { ...proj, dir: "/w/shop-third", files: ["/w/shop-third/compose.yaml"] };
+  kiri.on({ type: "composeprojects", logos: {}, projects: [projThird, projBlog] });
+  cmpOpen("shop");
+  // Stay on Structure tab (Variables not opened yet, so varAsk === 0): delayed ack arrives.
+  kiri.on(saved({ vars: { OLD_SECRET: "99" }, text: "OLD_SECRET=99\n", ask: oldSaveAsk }));
+  eq([cmp.vars, cmp.varDrafts.has("shop\0/w/shop-third")], [null, false], "delayed reply rejected before vars read");
+});
+
+t("Save ack arriving while viewing another project's Structure tab never leaves stale cached variables", () => {
+  const projThird = { ...proj, dir: "/w/shop-third", files: ["/w/shop-third/compose.yaml"] };
+  kiri.on({ type: "composeprojects", logos: {}, projects: [projThird, projBlog] });
+  cmpOpen("shop");
+  sent.length = 0;
+  click(document.querySelector('[data-cmptab="vars"]'));
+  const readAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  kiri.on(saved({ vars: { A: "1" }, text: "A=1\n", ask: readAsk }));
+  type("A=2\n");
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  const saveAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  // Switch to blog's Structure tab (not Variables), then let shop's Save ack land.
+  cmpOpen("blog");
+  sent.length = 0;
+  kiri.on(saved({ vars: { A: "2" }, text: "A=2\n", ask: saveAsk }));
+  eq([cmp.varSaving, cmp.vars, sent.filter((m) => m.type === "composeplan").length], [null, null, 0], "Save settled cleanly without planning blog or caching stale vars");
+  // Return to shop Variables: fetches fresh values instead of showing stale A=1.
+  cmpOpen("shop");
+  sent.length = 0;
+  click(document.querySelector('[data-cmptab="vars"]'));
+  const freshAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  eq(typeof freshAsk, "number", "fresh composevars requested");
+  kiri.on(saved({ vars: { A: "2" }, text: "A=2\n", ask: freshAsk }));
+  eq([ta().value, dot()], ["A=2\n", false], "fresh saved text displayed");
+});
 report(R);
