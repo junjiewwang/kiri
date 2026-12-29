@@ -8334,10 +8334,17 @@ function cmpEvent(e) {
     same = sig === cmp.listSig && !!cmp.list && !cmp.opening; cmp.listSig = sig;
     cmpHWait(false); cmpLogos(e.logos); cmp.list = e; $("n-compose").textContent = cmpCount() || ""; navTags();
     // Prune unsaved variable drafts only on a real project list (not when a
-    // transient engine error sends projects: []).
+    // transient engine error sends projects: []). Also invalidate any in-flight
+    // Save whose project was removed or moved to another directory.
     if (!e.error) {
       const liveKeys = new Set((e.projects || []).map((x) => cmpVarKey(x.name, x.dir || "")));
       for (const k of [...cmp.varDrafts.keys()]) if (!liveKeys.has(k)) cmp.varDrafts.delete(k);
+      if (cmp.varSaving && !liveKeys.has(cmp.varSaving.key)) {
+        const gone = cmp.varSaving.name;
+        cmp.varSaving = null;
+        cmp.varCleared.set(gone, cmp.varSeq);
+        cmp.varSeq++;
+      }
     }
     // Asked for by name (a stale link, a file just opened) and not in the new list: it's gone.
     if (cmp.opening && !cmpProject(cmp.opening) && e.ask >= cmp.openFrom) { cmp.opening = null; toast("error", tr("That project is gone")); }
@@ -8397,9 +8404,10 @@ function cmpEvent(e) {
     // or moved, even if the reopened project has not read variables yet.
     if (hasAsk && e.ask <= (cmp.varCleared.get(e.name) || 0)) return;
     // Match pending Save independently of `cmpProject(e.name)` when `ask` is
-    // present so a Save ack landing during a failed `composeprojects` refresh
-    // still completes and re-enables Save.
-    const savedMine = !!cmp.varSaving && cmp.varSaving.name === e.name && (hasAsk ? cmp.varSaving.ask === e.ask : cmp.varSaving.key === cmpVarKey(e.name, proj?.dir || ""));
+    // present (so a Save ack landing during a failed `composeprojects` refresh
+    // still completes), while refusing any Save whose project moved to another dir.
+    const projMatchesSave = !proj || cmpVarKey(e.name, proj.dir || "") === cmp.varSaving?.key;
+    const savedMine = !!cmp.varSaving && cmp.varSaving.name === e.name && projMatchesSave && (hasAsk ? cmp.varSaving.ask === e.ask : true);
     const readMine = e.name === cmp.open && (!hasAsk || (!!cmp.varAsk && e.ask === cmp.varAsk));
     // Every tagged reply must match either our outstanding Save or our active read.
     if (hasAsk && !savedMine && !readMine) return;
@@ -8419,7 +8427,13 @@ function cmpEvent(e) {
       if (savedMine) {
         const saving = cmp.varSaving;
         cmp.varSaving = null;
-        if (e.name === cmp.open) cmp.varErr = "";
+        if (e.name === cmp.open) {
+          cmp.varErr = "";
+          // A successful Save already carries the authoritative post-save state;
+          // drop any concurrent Read that raced with it so pre-save values can't
+          // overwrite what was just saved.
+          cmp.varAsk = 0;
+        }
         if (cmp.vars?.name === e.name) cmp.vars = { ...e, _dir: dir };
         if (!cmp.varDrafts.has(saving.key) || cmp.varDrafts.get(saving.key) === saving.text) {
           cmp.varDrafts.delete(saving.key);
@@ -8428,8 +8442,6 @@ function cmpEvent(e) {
         // Saved values change what `up -d` would do: ask for the plan again
         // when this project is open, so Apply reflects the saved values.
         if (e.name === cmp.open) cmpPlanSoon();
-      } else if (e.name === cmp.open && !cmp.varSaving) {
-        cmp.varErr = "";
       }
       if (e.name === cmp.open) {
         cmp.vars = { ...e, _dir: dir };

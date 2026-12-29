@@ -196,8 +196,9 @@ t("Save A -> open B -> return to A does not deadlock in either reply order", () 
   const readAsk1 = sent.find((m) => m.type === "composevars")?.value?.ask;
   kiri.on(saved({ vars: { ROUND1: "1" }, text: "ROUND1=1\n", ask: saveAsk1 }));
   eq([!!ta(), ta().value, cmp.varSaving, document.querySelector("#cmp-vars-save").disabled], [true, "ROUND1=1\n", null, false], "Save-first loaded editor");
-  kiri.on(saved({ vars: { ROUND1: "1" }, text: "ROUND1=1\n", ask: readAsk1 }));
-  eq([ta().value, dot()], ["ROUND1=1\n", false], "Read after Save stayed clean");
+  // Even if the concurrent Read A carries stale pre-save text, it must not overwrite the acknowledged Save.
+  kiri.on(saved({ vars: { KEEP_ME: "1" }, text: "KEEP_ME=1\n", ask: readAsk1 }));
+  eq([ta().value, dot()], ["ROUND1=1\n", false], "stale Read after Save ignored");
 
   // Order 2: Read A arrives before Save A.
   type("ROUND2=2\n");
@@ -214,6 +215,22 @@ t("Save A -> open B -> return to A does not deadlock in either reply order", () 
   eq([!!ta(), ta().value, cmp.varSaving?.ask, document.querySelector("#cmp-vars-save").disabled], [true, "ROUND2=2\n", saveAsk2, true], "Read-first loaded editor with draft");
   kiri.on(saved({ vars: { ROUND2: "2" }, text: "ROUND2=2\n", ask: saveAsk2 }));
   eq([ta().value, dot(), cmp.varSaving, document.querySelector("#cmp-vars-save").disabled], ["ROUND2=2\n", false, null, false], "Save-second cleared saving and re-enabled Save");
+
+  // Order 3: Refused Save arrives before Read A: Read A loads the editor and keeps the Save warning.
+  type("BAD_VAR=1\n");
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  const saveAsk3 = sent.find((m) => m.type === "composevars")?.value?.ask;
+  cmpOpen("blog");
+  click(document.querySelector('[data-cmptab="vars"]'));
+  cmpOpen("shop");
+  sent.length = 0;
+  click(document.querySelector('[data-cmptab="vars"]'));
+  const readAsk3 = sent.find((m) => m.type === "composevars")?.value?.ask;
+  kiri.on({ type: "composevars", name: "shop", error: "PATH isn't a variable Kiri can set", ask: saveAsk3 });
+  kiri.on(saved({ vars: { ROUND2: "2" }, text: "ROUND2=2\n", ask: readAsk3 }));
+  eq([ta().value, dot(), !!document.querySelector("#cmp-tab .warn"), cmp.varSaving], ["BAD_VAR=1\n", true, true, null], "Read after refused Save kept error warning and draft");
+  click(document.querySelector("[data-cmpvardiscard]"));
 });
 
 t("Save ack arriving during a failed composeprojects refresh still completes and re-enables Save", () => {
@@ -269,5 +286,25 @@ t("Save ack arriving while viewing another project's Structure tab never leaves 
   eq(typeof freshAsk, "number", "fresh composevars requested");
   kiri.on(saved({ vars: { A: "2" }, text: "A=2\n", ask: freshAsk }));
   eq([ta().value, dot()], ["A=2\n", false], "fresh saved text displayed");
+});
+
+t("old Save ack is rejected when project changes directory while another project is open", () => {
+  type("OLD_DIR_VAL=1\n");
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  const oldAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  // Switch to blog, then shop moves to a new directory via composeprojects.
+  cmpOpen("blog");
+  const projFourth = { ...proj, dir: "/w/shop-fourth", files: ["/w/shop-fourth/compose.yaml"] };
+  kiri.on({ type: "composeprojects", logos: {}, projects: [projFourth, projBlog] });
+  // Switch back to shop and open Variables (read pending); old Save ack arrives.
+  cmpOpen("shop");
+  sent.length = 0;
+  click(document.querySelector('[data-cmptab="vars"]'));
+  const readAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  kiri.on(saved({ vars: { OLD_DIR_VAL: "1" }, text: "OLD_DIR_VAL=1\n", ask: oldAsk }));
+  eq([cmp.vars, cmp.varSaving], [null, null], "old dir Save ack rejected");
+  kiri.on(saved({ vars: {}, text: "", ask: readAsk }));
+  eq([ta().value, dot()], ["", false], "new directory starts clean");
 });
 report(R);
