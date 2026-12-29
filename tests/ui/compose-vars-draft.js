@@ -123,16 +123,62 @@ t("Discard reverts the draft and hides the dot", () => {
   eq([ta().value, dot(), discVisible(), cmp.varDrafts.has("shop\0/w/shop")], ["# note\nNEW_VAR=typed\n", false, false, false], "after discard");
 });
 
-t("forgetting a project and reopening another directory with the same name never leaks the old draft", () => {
+t("forgetting a project and reopening another directory with the same name never leaks the old draft or stale response", () => {
   type("SECRET_FROM_OLD_DIR=hunter2\n");
-  eq(cmp.varDrafts.has("shop\0/w/shop"), true, "old dir draft present");
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  const oldAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  eq([cmp.varDrafts.has("shop\0/w/shop"), typeof oldAsk, document.querySelector("#cmp-vars-save").disabled], [true, "number", true], "old dir draft present and Save disabled");
   // Simulate project forget + new project under the same name at a different path.
   cmpVarClear("shop");
   const projNew = { ...proj, dir: "/w/shop-other", files: ["/w/shop-other/compose.yaml"] };
   kiri.on({ type: "composeprojects", logos: {}, projects: [projNew, projBlog] });
   cmpOpen("shop");
+  sent.length = 0;
   click(document.querySelector('[data-cmptab="vars"]'));
-  kiri.on(saved({ vars: {}, text: "" }));
+  const newAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  // A delayed response from the forgotten project's ask must be ignored.
+  kiri.on(saved({ vars: { SECRET_FROM_OLD_DIR: "hunter2" }, text: "SECRET_FROM_OLD_DIR=hunter2\n", ask: oldAsk }));
+  eq(cmp.vars, null, "stale response from forgotten project ignored");
+  kiri.on(saved({ vars: {}, text: "", ask: newAsk }));
   eq([ta().value, dot(), cmp.varDrafts.size], ["", false, 1], "old dir secret not restored; blog draft intact");
+});
+
+t("a failed composeprojects refresh does not wipe unsaved drafts", () => {
+  type("KEEP_ME=1\n");
+  kiri.on({ type: "composeprojects", error: "engine stopped", logos: {}, projects: [] });
+  eq([cmp.varDrafts.get("shop\0/w/shop-other"), cmp.varDrafts.get("blog\0/w/blog")], ["KEEP_ME=1\n", "BLOG_ONLY=2\n"], "drafts survive failed project list");
+  const projNew = { ...proj, dir: "/w/shop-other", files: ["/w/shop-other/compose.yaml"] };
+  kiri.on({ type: "composeprojects", logos: {}, projects: [projNew, projBlog] });
+  cmpOpen("shop");
+  click(document.querySelector('[data-cmptab="vars"]'));
+  eq([ta().value, dot()], ["KEEP_ME=1\n", true], "draft restored once engine recovers");
+});
+
+t("a stale composevars reply cannot clear a newer Save and reverting during Save preserves the revert", () => {
+  const beforeEl = ta();
+  // Unsolicited composevars changing variable count must not rebuild textarea or reset selection.
+  ta().setSelectionRange(2, 4);
+  kiri.on(saved({ vars: { A: "1", B: "2" }, text: "A=1\nB=2\n" }));
+  eq([ta() === beforeEl, ta().value, ta().selectionStart, ta().selectionEnd], [true, "KEEP_ME=1\n", 2, 4], "variable count change kept textarea and selection");
+
+  // Save a new value; while in flight, a stale earlier reply is ignored, and
+  // reverting back to the saved text keeps the revert after the Save ack lands.
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  const saveAsk = sent.find((m) => m.type === "composevars")?.value?.ask;
+  // Double-clicking Save while in flight must not send a second request.
+  sent.length = 0;
+  click(document.querySelector("[data-cmpvarsave]"));
+  eq(sent.filter((m) => m.type === "composevars").length, 0, "duplicate save blocked");
+  // Stale reply with an older ask must be ignored.
+  kiri.on(saved({ vars: { OLD: "0" }, text: "OLD=0\n", ask: saveAsk - 1 }));
+  eq([cmp.varSaving?.ask, ta().value], [saveAsk, "KEEP_ME=1\n"], "stale reply ignored");
+  // User reverts to the pre-save text while Save is in flight.
+  type("A=1\nB=2\n");
+  // Now the Save ack arrives for KEEP_ME=1\n: it must NOT overwrite the revert!
+  kiri.on(saved({ vars: { KEEP_ME: "1" }, text: "KEEP_ME=1\n", ask: saveAsk }));
+  eq([ta().value, dot(), cmp.varDrafts.get("shop\0/w/shop-other"), document.querySelector("#cmp-vars-save").disabled],
+    ["A=1\nB=2\n", true, "A=1\nB=2\n", false], "revert during Save survived ack and re-enabled Save");
 });
 report(R);

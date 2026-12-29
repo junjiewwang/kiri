@@ -5514,7 +5514,7 @@ pub fn handle(cmd: &str, name: String, value: &Value, cli: Cli, store: Store, em
         }
         "composelogs" => send(logs_event(cli, store, &name)),
         // The person's own variables: get, or set and get.
-        "composevars" => send(vars_event(cli, store, &name, value.get("vars"), value["text"].as_str())),
+        "composevars" => send(asked(vars_event(cli, store, &name, value.get("vars"), value["text"].as_str()), &value["ask"])),
         // Takes an opened file's project off the list (its file stays).
         "composeforget" => {
             if let Err(e) = save_opened(store, |n, _| n != name, None) {
